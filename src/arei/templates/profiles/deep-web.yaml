@@ -1,0 +1,5 @@
+schema_version: 3
+name: deep-web
+description: Keyword web crawl and site mapping
+mcps: [tavily]
+skills: []

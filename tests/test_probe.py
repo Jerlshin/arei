@@ -1,0 +1,123 @@
+"""MCP probe against fake stdio and HTTP servers (no network, no credentials)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+
+from arei.probe import probe
+
+FAKE_STDIO = r'''
+import json, sys
+print("starting up (log line on stdout)", flush=True)
+TOOLS = [{"name": f"t{i}", "inputSchema": {"type": "object"}} for i in range(5)]
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    m, rid = msg["method"], msg["id"]
+    if m == "initialize":
+        res = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1"}}
+    elif m == "tools/list":
+        cur = (msg.get("params") or {}).get("cursor")
+        res = {"tools": TOOLS[3:]} if cur == "p2" else {"tools": TOOLS[:3], "nextCursor": "p2"}
+    elif m == "tools/call":
+        res = {"content": [{"type": "text", "text": "pong"}], "isError": msg["params"]["name"] != "t0"}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "nope"}}), flush=True)
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
+'''
+
+
+@pytest.fixture
+def stdio_spec(tmp_path):
+    script = tmp_path / "fake_mcp.py"
+    script.write_text(FAKE_STDIO)
+    return {"transport": "stdio", "command": sys.executable, "args": [str(script)], "healthcheck": {"min_tools": 5, "expected_tools": ["t0"]}}
+
+
+def test_stdio_paginates_and_reports_healthy(stdio_spec):
+    r = probe("fake", stdio_spec, {})
+    assert r.state == "healthy" and r.tools == 5, r
+
+
+def test_stdio_below_minimum_is_unhealthy(stdio_spec):
+    stdio_spec["healthcheck"] = {"min_tools": 30}
+    r = probe("fake", stdio_spec, {})
+    assert r.state == "unhealthy" and "minimum 30" in r.detail
+
+
+def test_stdio_tool_call(stdio_spec):
+    assert probe("fake", stdio_spec, {}, call=("t0", {})).call == "t0: ok"
+    assert probe("fake", stdio_spec, {}, call=("t1", {})).call == "t1: error"
+
+
+def test_missing_credential_is_skipped_not_probed(stdio_spec):
+    stdio_spec["env"] = {"KEY": "${SOME_KEY}"}
+    r = probe("fake", stdio_spec, {})
+    assert r.state == "skipped" and "SOME_KEY" in r.detail
+
+
+def test_dead_server_is_unreachable(tmp_path):
+    r = probe("dead", {"transport": "stdio", "command": sys.executable, "args": ["-c", "pass"]}, {}, timeout=5)
+    assert r.state == "unreachable"
+
+
+def test_oauth_servers_are_not_probed():
+    r = probe("o", {"transport": "http", "url": "https://example.invalid/mcp", "auth": "oauth"}, {})
+    assert r.state == "oauth"
+
+
+class _Handler(BaseHTTPRequestHandler):
+    token = "Bearer right-token-value"  # noqa: S105 - synthetic test value
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):  # noqa: N802
+        if self.headers.get("Authorization") != self.token:
+            self.send_response(401)
+            self.end_headers()
+            return
+        msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "id" not in msg:
+            self.send_response(202)
+            self.end_headers()
+            return
+        if msg["method"] == "initialize":
+            res = {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "h", "version": "1"}}
+        else:
+            res = {"tools": [{"name": "a"}, {"name": "b"}]}
+        body = "event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Mcp-Session-Id", "s1")
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+
+@pytest.fixture
+def http_url():
+    srv = HTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+    srv.shutdown()
+
+
+def test_http_authorised_and_unauthorised(http_url):
+    spec = {"transport": "http", "url": http_url, "headers": {"Authorization": "Bearer ${TOKEN}"}, "healthcheck": {"min_tools": 2}}
+    ok = probe("h", spec, {"TOKEN": "right-token-value"})
+    assert ok.state == "healthy" and ok.tools == 2
+    bad = probe("h", spec, {"TOKEN": "wrong-token-value"})
+    assert bad.state == "unauthorised" and "wrong-token-value" not in bad.detail
+
+
+def test_probe_cli_validates_arguments(ready):
+    assert ready.cli("probe", "--server", "nope").code == 2
+    assert ready.cli("probe", "--call", "x").code == 2

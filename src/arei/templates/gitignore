@@ -1,0 +1,6 @@
+# AREI config directory: runtime state and local data never belong in Git.
+state/
+memory/index/
+memory/index.sqlite
+*.tmp
+.DS_Store

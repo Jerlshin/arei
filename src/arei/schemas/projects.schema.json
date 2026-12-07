@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Jerlshin/arei/schemas/projects.schema.json",
+  "title": "AREI project intent",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "projects"],
+  "properties": {
+    "schema_version": {"const": 3},
+    "projects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "path", "profiles"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+          "path": {"type": "string", "minLength": 1},
+          "trust_zone": {"type": "string", "description": "Optional. Must agree with the zone derived from the path."},
+          "profiles": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+          "worktrees": {"enum": ["registered", "all"],
+                        "description": "Which Git worktrees get Codex/Antigravity workspace files: only the registered checkout (default) or every worktree of the repository."},
+          "workspace_credentials": {"enum": ["reference", "local-file"],
+                                    "description": "reference (default): workspace files hold environment-variable references only. local-file: credential values are written into owner-only, Git-excluded workspace files (standard zones only)."}
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Jerlshin/arei/schemas/safety.schema.json",
+  "title": "AREI accident-guard policy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "catastrophic_denies"],
+  "properties": {
+    "schema_version": {"const": 3},
+    "execution_defaults": {
+      "type": "object",
+      "description": "Documentation of the native permission modes the user chose. AREI does not write or enforce these."
+    },
+    "zone_command_blocks": {"type": "boolean", "description": "Deny blocked_commands from trust-zones.yaml inside each zone."},
+    "catastrophic_denies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "regex"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-z0-9-]+$"},
+          "description": {"type": "string"},
+          "regex": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  }
+}

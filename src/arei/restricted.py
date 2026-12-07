@@ -1,0 +1,124 @@
+"""Fail-closed launcher policy for restricted work.
+
+A project is *restricted* when its trust zone is classified ``restricted`` or
+one of its profiles sets ``restricted: true``. AREI then:
+
+* configures no MCP servers for it (``arei apply`` removes any it owned), and
+* refuses ``arei run`` unless an enforced isolation backend verifies.
+
+The only backend is ``os-user``: restricted work must run under a dedicated
+operating-system account, and the personal account's AREI configuration,
+vault and age identity must be unreadable from it. Separation then comes
+from OS file permissions, which hold whatever the agent does. Every check
+that cannot be completed counts as a failure; nothing falls back to
+unrestricted execution.
+
+Process sandboxes (sandbox-exec, Landlock, AppContainer) are not used: agent
+CLIs need broad network and file access, so a profile tight enough to matter
+breaks them and one loose enough to work does not isolate. See
+docs/restricted-work.md.
+"""
+
+from __future__ import annotations
+
+import getpass
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import Config
+from .desired import compose
+from .errors import UnsupportedError
+from .paths import IS_WINDOWS, canonical, contract_str, expand_path
+
+
+@dataclass
+class Verdict:
+    restricted: bool
+    zone: str
+    project: str | None
+    reasons: list[str]
+
+
+def classify(cfg: Config, cwd: Path) -> Verdict:
+    zone = cfg.zone_for(cwd)
+    proj = cfg.project_for(cwd)
+    reasons = []
+    z = cfg.zones.get(zone)
+    if z and z.restricted:
+        reasons.append(f"zone '{zone}' is classified restricted")
+    if proj:
+        _, _, restricted = compose(cfg, list(proj.profiles), zone)
+        if restricted and not (z and z.restricted):
+            reasons.append(f"project '{proj.id}' uses a restricted profile")
+    return Verdict(bool(reasons), zone, proj.id if proj else None, reasons)
+
+
+def _default_protected(cfg: Config) -> list[Path]:
+    paths = [cfg.root]
+    if cfg.secrets.vault_file:
+        paths.append(cfg.secrets.vault_file)
+    if cfg.secrets.age_key_file:
+        paths.append(cfg.secrets.age_key_file)
+    return paths
+
+
+def verify_isolation(cfg: Config, verdict: Verdict, *, current_user: str | None = None, readable=None) -> list[str]:
+    """Return problems; empty means the backend verified."""
+    readable = readable or (lambda p: os.access(p, os.R_OK))
+    z = cfg.zones.get(verdict.zone)
+    iso = (z.isolation if z else None) or {}
+    if not iso:
+        return ["no isolation backend is configured for this zone (zones.<name>.isolation)"]
+    if iso.get("backend") != "os-user":
+        return [f"unknown isolation backend {iso.get('backend')!r}"]
+    problems = []
+    want = iso.get("user")
+    if not want:
+        problems.append("isolation.user is not set")
+    try:
+        me = current_user or getpass.getuser()
+    except Exception:  # noqa: BLE001 - unknown identity is a failure, not a pass
+        me = None
+    if not me:
+        problems.append("cannot determine the current OS account")
+    elif want and me != want:
+        problems.append(f"restricted work must run as OS account '{want}', not '{me}'")
+    protected = [expand_path(p) for p in iso.get("protected_paths") or []] or _default_protected(cfg)
+    for p in protected:
+        try:
+            exists = p.exists()
+        except OSError:
+            exists = True  # cannot even stat: treat as present and check readability below
+        if exists and readable(p):
+            problems.append(f"{contract_str(str(p))} is readable from this account; the personal account's files must not be")
+    return problems
+
+
+def run(cfg: Config, argv: list[str], *, cwd: Path | None = None) -> int:
+    if not argv:
+        raise UnsupportedError("nothing to run", hint="usage: arei run -- <command> [args...]")
+    here = canonical(cwd or Path.cwd())
+    verdict = classify(cfg, here)
+    env = dict(os.environ, AREI_ZONE=verdict.zone)
+    if verdict.project:
+        env["AREI_PROJECT"] = verdict.project
+    if verdict.restricted:
+        problems = verify_isolation(cfg, verdict)
+        if problems:
+            raise UnsupportedError(
+                "restricted work cannot be launched: " + "; ".join(verdict.reasons) + ". Isolation check failed: " + "; ".join(problems),
+                hint="restricted work needs a dedicated OS account (see docs/restricted-work.md); AREI will not fall back to unrestricted execution",
+            )
+        env["AREI_RESTRICTED"] = "1"
+    if IS_WINDOWS:
+        return subprocess.call(argv, env=env)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        os.execvpe(argv[0], argv, env)  # noqa: S606 - argv is the user's own command, no shell
+    except FileNotFoundError:
+        raise UnsupportedError(f"command not found: {argv[0]}") from None
+    return 0  # pragma: no cover

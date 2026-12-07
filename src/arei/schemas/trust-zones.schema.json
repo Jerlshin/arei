@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Jerlshin/arei/schemas/trust-zones.schema.json",
+  "title": "AREI trust zones",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "zones"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 3
+    },
+    "default_zone": {
+      "type": "string"
+    },
+    "zones": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "classification",
+          "paths"
+        ],
+        "properties": {
+          "classification": {
+            "enum": [
+              "standard",
+              "guarded",
+              "restricted"
+            ],
+            "description": "standard: full access. guarded: full access plus application-level accident guards (NOT isolation). restricted: requires an enforced isolation backend; AREI fails closed without one."
+          },
+          "description": {
+            "type": "string"
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "memory_visibility": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "blocked_commands": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._+-]+$"
+            },
+            "uniqueItems": true
+          },
+          "blocked_mcps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "isolation": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "backend"
+            ],
+            "description": "Enforced isolation backend for restricted zones. Without one, AREI refuses restricted launches.",
+            "properties": {
+              "backend": {
+                "enum": [
+                  "os-user"
+                ]
+              },
+              "user": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Dedicated OS account that must run restricted work"
+              },
+              "protected_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "Paths that must NOT be readable from the restricted account (defaults: the AREI config dir, vault and age identity of the personal account)"
+              }
+            }
+          }
+        }
+      }
+    },
+    "home_memory_visibility": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true,
+      "description": "Zones whose memories are visible when the working directory is exactly the home directory."
+    }
+  }
+}

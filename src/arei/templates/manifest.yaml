@@ -1,0 +1,32 @@
+# AREI manifest (schema v3). Paths may use ~ or ${HOME}.
+schema_version: 3
+name: arei
+global_profile: core
+# Describes the default posture; AREI does not change agent permission modes.
+execution_mode: full-access-with-catastrophic-guardrails
+secrets:
+  backend: sops-age            # or: none
+  vault_file: secrets/secrets.sops.yaml
+  sops_config: secrets/.sops.yaml
+  age_key_file: ~/.config/sops/age/keys.txt
+snapshots:
+  encryption: age              # payloads and manifests encrypted to the local age identity; "none" = owner-only plaintext
+  retain: 20
+targets:
+  claude_code:
+    profiles:
+      - name: default
+        config: ~/.claude.json
+        settings: ~/.claude/settings.json
+        rules: ~/.claude/CLAUDE.md
+  codex:
+    config: ~/.codex/config.toml
+    hooks: ~/.codex/hooks.json
+    rules: ~/.codex/AGENTS.md
+  antigravity:
+    config: ~/.gemini/config/mcp_config.json
+    hooks: ~/.gemini/config/hooks.json
+    rules: ~/.gemini/GEMINI.md
+    workspace_mcp: true
+memory:
+  global_dir: memory/global

@@ -1,0 +1,5 @@
+schema_version: 3
+name: aws-cloud
+description: AWS infrastructure, Bedrock, IAM and observability
+mcps: [aws-mcp]
+skills: []

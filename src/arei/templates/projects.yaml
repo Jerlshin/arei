@@ -1,0 +1,7 @@
+# Registered projects (schema v3). `arei apply` configures per-project MCP
+# servers for every installed client from this file; `arei project add` edits it.
+schema_version: 3
+projects: []
+#  - id: my-paper
+#    path: ${HOME}/research/my-paper
+#    profiles: [research-ml, scholarly-writing]

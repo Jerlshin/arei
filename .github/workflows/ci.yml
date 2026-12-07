@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      AREI_REQUIRE_SOPS: "1"  # vault tests must run, not skip
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.11.15"
+          python-version: ${{ matrix.python }}
+          enable-cache: false
+      - name: Install sops and age (SHA-256 verified)
+        run: uv run --no-project python scripts/ci/fetch_tools.py
+      - name: Install locked environment
+        run: uv sync --locked
+      - name: Lint
+        run: uv run ruff check src tests scripts
+      - name: Tests
+        run: uv run pytest -q
+      - name: Installed entry points work
+        run: |
+          uv run arei version
+          uv run arei --help
+
+  hygiene:
+    name: privacy, secrets, dependencies, package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.11.15"
+          python-version: "3.12"
+          enable-cache: false
+      - name: Privacy check (paths, e-mail addresses, keys, credential formats)
+        run: uv run --no-project python scripts/privacy_check.py
+      - name: gitleaks over the full history
+        run: |
+          curl -sSfL -o gitleaks.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tgz" | sha256sum -c -
+          tar -xzf gitleaks.tgz gitleaks
+          ./gitleaks git --redact --no-banner --exit-code 1 .
+      - name: Audit locked runtime dependencies
+        run: |
+          uv export --locked --no-dev --no-emit-project --no-hashes --format requirements-txt -o requirements.txt
+          uvx pip-audit==2.10.1 -r requirements.txt --strict --progress-spinner off
+      - name: Build and inspect the distribution
+        run: |
+          uv build
+          python3 - <<'EOF'
+          import pathlib, sys, tarfile, zipfile
+          wheel = next(pathlib.Path("dist").glob("*.whl"))
+          names = zipfile.ZipFile(wheel).namelist()
+          bad = [n for n in names if any(s in n for s in (".sops.yaml", "keys.txt", "ledger.json", "/state/", ".arei/"))]
+          sdist = next(pathlib.Path("dist").glob("*.tar.gz"))
+          bad += [n for n in tarfile.open(sdist).getnames() if any(s in n for s in (".sops.yaml", "keys.txt", ".venv/", ".git/"))]
+          print(f"{wheel.name}: {len(names)} files; {sdist.name}")
+          sys.exit(f"unexpected files in distribution: {bad}" if bad else 0)
+          EOF
+      - name: Wheel installs into a clean tool environment
+        run: |
+          uv tool install --python 3.12 dist/*.whl
+          arei version

@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Jerlshin/arei/schemas/manifest.schema.json",
+  "title": "AREI manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "global_profile",
+    "targets"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 3
+    },
+    "name": {
+      "type": "string"
+    },
+    "global_profile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "execution_mode": {
+      "type": "string",
+      "description": "Descriptive only. AREI does not change native permission modes."
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend"
+      ],
+      "properties": {
+        "backend": {
+          "enum": [
+            "sops-age",
+            "none"
+          ]
+        },
+        "vault_file": {
+          "type": "string"
+        },
+        "sops_config": {
+          "type": "string"
+        },
+        "age_key_file": {
+          "type": "string"
+        }
+      },
+      "if": {
+        "properties": {
+          "backend": {
+            "const": "sops-age"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "vault_file",
+          "sops_config",
+          "age_key_file"
+        ]
+      }
+    },
+    "snapshots": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "encryption": {
+          "enum": [
+            "age",
+            "none"
+          ]
+        },
+        "retain": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      }
+    },
+    "targets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "claude_code": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profiles"
+          ],
+          "properties": {
+            "profiles": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "config",
+                  "settings"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "config": {
+                    "type": "string"
+                  },
+                  "settings": {
+                    "type": "string"
+                  },
+                  "rules": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "codex": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "config"
+          ],
+          "properties": {
+            "config": {
+              "type": "string"
+            },
+            "hooks": {
+              "type": "string"
+            },
+            "rules": {
+              "type": "string"
+            }
+          }
+        },
+        "antigravity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "config"
+          ],
+          "properties": {
+            "config": {
+              "type": "string"
+            },
+            "hooks": {
+              "type": "string"
+            },
+            "rules": {
+              "type": "string"
+            },
+            "workspace_mcp": {
+              "type": "boolean",
+              "description": "Write <project>/.agents/mcp_config.json overlays. Off unless the installed client is verified to load them."
+            },
+            "shared_homes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "claude_project_dirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Claude Code project directories to read native memories from. Default: <profile dir>/projects for every Claude target."
+        },
+        "global_dir": {
+          "type": "string",
+          "description": "AREI-owned global notes, relative to the config dir."
+        }
+      }
+    }
+  }
+}

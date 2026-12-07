@@ -1,0 +1,5 @@
+# Agent skills (schema v3). `arei skills status` reports drift; `arei skills sync` links mirrors.
+schema_version: 3
+canonical_dir: ~/.agents/skills
+mirrors: []
+custom_skills: []

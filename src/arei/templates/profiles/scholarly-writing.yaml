@@ -1,0 +1,5 @@
+schema_version: 3
+name: scholarly-writing
+description: Scholarly literature, verified DOIs and citation audit
+mcps: [arxiv, openalex]
+skills: []

@@ -1,0 +1,5 @@
+schema_version: 3
+name: research-ml
+description: ML experimentation and model hub
+mcps: [huggingface]
+skills: []

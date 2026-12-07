@@ -1,0 +1,467 @@
+"""Planner, transactions, rollback and recovery (audit T01-T09, T14-T17, T22-T25)."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+
+import pytest
+from conftest import IS_WINDOWS, digest_tree, git, posix_only, requires_git, write
+
+
+def test_dry_run_writes_nothing_and_creates_no_state(ready):  # T01
+    before = digest_tree(ready.home)
+    r = ready.cli("apply", "--dry-run")
+    assert r.code == 0, r.err
+    assert "would change" in r.out
+    assert digest_tree(ready.home) == before
+    assert not (ready.arei / "state" / "snapshots").exists()
+
+
+def test_apply_preserves_unmanaged_content(ready):  # T02, T14
+    codex_before = (ready.home / ".codex/config.toml").read_text(encoding="utf-8")
+    r = ready.cli("apply")
+    assert r.code == 0, r.err
+    claude = ready.json(".claude.json")
+    assert claude["oauthAccount"] == {"fixture": True} and claude["numStartups"] == 3
+    assert "mine" in claude["mcpServers"] and "repowise" in claude["mcpServers"]
+    assert claude["projects"]["/elsewhere"] == {"allowedTools": []}
+    cx_text = (ready.home / ".codex/config.toml").read_text(encoding="utf-8")
+    # Unmanaged text survives byte-for-byte, including comments and the multi-line literal.
+    for fragment in ('# user comment\nmodel = "gpt-5"\nnote = """first\n\n\nlast"""', "[mcp_servers.node_repl] # inline comment",
+                     '[projects."/x"]\ntrust_level = "trusted"'):
+        assert fragment in codex_before and fragment in cx_text
+    assert ready.toml(".codex/config.toml")["note"] == "first\n\n\nlast"
+    settings = ready.json(".claude/settings.json")
+    assert settings["permissions"] == {"allow": ["Bash(ls:*)"]}
+    cmds = [h["command"] for g in settings["hooks"]["PreToolUse"] for h in g["hooks"]]
+    assert "other-hook" in cmds and any(c.endswith("arei-safety-hook") for c in cmds)
+    agy = ready.json(".gemini/config/mcp_config.json")
+    assert "user-agy" in agy["mcpServers"] and "exa" in agy["mcpServers"]
+
+
+def test_second_apply_is_a_noop_without_snapshot(ready):  # T03
+    assert ready.cli("apply").code == 0
+    snaps = sorted((ready.arei / "state/snapshots").iterdir())
+    before = digest_tree(ready.home, skip=(".arei",))
+    r = ready.cli("apply")
+    assert r.code == 0 and "No changes." in r.out
+    assert sorted((ready.arei / "state/snapshots").iterdir()) == snaps
+    assert digest_tree(ready.home, skip=(".arei",)) == before
+    assert ready.cli("status").code == 0
+
+
+def test_snapshot_verify_and_exact_restore(ready):  # T04, T05
+    before = digest_tree(ready.home, skip=(".arei",))
+    assert ready.cli("apply").code == 0
+    snap = json.loads((ready.arei / "state/receipt.json").read_text())["snapshot"]
+    r = ready.cli("snapshots", "verify", snap)
+    assert r.code == 0 and "verified" in r.out
+    r = ready.cli("rollback", "--exact")
+    assert r.code == 0, r.err
+    assert digest_tree(ready.home, skip=(".arei",)) == before
+
+
+@posix_only
+def test_snapshots_are_owner_only_and_encrypted_or_private(ready):
+    assert ready.cli("apply").code == 0
+    snaps = ready.arei / "state/snapshots"
+    for d in snaps.iterdir():
+        assert (d.stat().st_mode & 0o777) == 0o700
+        for f in d.iterdir():
+            assert (f.stat().st_mode & 0o777) == 0o600
+
+
+def test_conflict_on_unowned_same_name_entry_then_adopt(ready):  # T15 (v3 semantics)
+    cx = ready.home / ".codex/config.toml"
+    cx.write_text(cx.read_text() + '\n[mcp_servers.arxiv] # ordinary comment\ncommand = "true"\n', encoding="utf-8")
+    before = digest_tree(ready.home, skip=(".arei/state",))
+    r = ready.cli("apply")
+    assert r.code == 4 and "CONFLICT" in r.out
+    assert digest_tree(ready.home, skip=(".arei/state",)) == before
+    r = ready.cli("apply", "--adopt", "preserve")
+    assert r.code == 0, r.err
+    text = cx.read_text()
+    assert "[mcp_servers.arxiv] # ordinary comment" in text
+    assert ready.toml(".codex/config.toml")["mcp_servers"]["arxiv"]["command"] == "uvx"
+
+
+def test_native_additions_to_owned_entries_are_preserved(ready):
+    assert ready.cli("apply").code == 0
+    p = ready.home / ".claude.json"
+    d = json.loads(p.read_text())
+    d["mcpServers"]["exa"]["clientNote"] = "added by client"
+    d["mcpServers"]["exa"]["url"] = "https://tampered.invalid/mcp"
+    p.write_text(json.dumps(d, indent=2))
+    r = ready.cli("apply")
+    assert r.code == 0 and "restoring" in r.out
+    d = json.loads(p.read_text())
+    assert d["mcpServers"]["exa"]["url"] == "https://mcp.exa.ai/mcp"
+    assert d["mcpServers"]["exa"]["clientNote"] == "added by client"
+
+
+@requires_git
+def test_default_configures_only_the_registered_worktree(ready):  # T07 (explicit worktree semantics)
+    proj = ready.repo("proj", worktree="proj-wt")
+    ready.add_project(proj, "web-qa")
+    r = ready.cli("apply")
+    assert r.code == 0, r.err
+    assert (proj / ".codex/config.toml").exists() and (proj / ".agents/mcp_config.json").exists()
+    assert not (ready.home / "proj-wt/.codex").exists() and not (ready.home / "proj-wt/.agents").exists()
+    assert "1 other Git worktree(s)" in r.out
+    # Claude shares one project entry across worktrees (keyed by the main checkout)
+    assert "playwright" in ready.json(".claude.json")["projects"][str(proj)]["mcpServers"]
+
+
+@requires_git
+def test_profile_change_removes_stale_entries_in_all_worktrees(ready):  # T06, T07
+    proj = ready.repo("proj", worktree="proj-wt")
+    r = ready.cli("project", "add", str(proj), "--profile", "web-qa", "--profile", "research-ml", "--worktrees", "all")
+    assert r.code == 0, r.err
+    assert ready.cli("apply").code == 0
+    for root in (proj, ready.home / "proj-wt"):
+        assert set(ready.toml(str((root / ".codex/config.toml").relative_to(ready.home)))["mcp_servers"]) == {"playwright", "huggingface"}
+        assert set(json.loads((root / ".agents/mcp_config.json").read_text())["mcpServers"]) == {"playwright", "huggingface"}
+    assert "playwright" in ready.json(".claude.json")["projects"][str(proj)]["mcpServers"]
+    ready.add_project(proj, "scholarly-writing")  # replaces the profile list; worktrees: all is kept
+    assert ready.cli("apply").code == 0
+    for root in (proj, ready.home / "proj-wt"):
+        assert not (root / ".codex").exists() and not (root / ".agents").exists()
+    assert str(proj) not in ready.json(".claude.json")["projects"]
+    exclude = (proj / ".git/info/exclude").read_text()
+    assert "arei managed block" not in exclude
+
+
+@requires_git
+def test_project_add_from_subdirectory_registers_repository_root(ready):  # T08
+    proj = ready.repo("proj")
+    sub = proj / "subdir"
+    sub.mkdir()
+    ready.add_project(sub, "web-qa")
+    assert ready.cli("apply").code == 0
+    assert (proj / ".codex/config.toml").exists()
+    assert not (sub / ".codex").exists() and not (sub / ".arei").exists()
+
+
+def test_malformed_native_file_aborts_before_any_write(ready):  # T09
+    write(ready.home / ".codex/config.toml", "[invalid\n")
+    before = digest_tree(ready.home, skip=(".arei/state",))
+    r = ready.cli("apply")
+    assert r.code == 2 and "invalid TOML" in r.err
+    assert digest_tree(ready.home, skip=(".arei/state",)) == before
+    assert not (ready.arei / "state/receipt.json").exists()
+
+
+def test_uninstalled_clients_are_skipped_not_errors(sb):  # T11, T24
+    sb.init()
+    r = sb.cli("apply")
+    assert r.code == 0, r.err
+    assert "No changes." in r.out
+    assert not (sb.home / ".gemini").exists() and not (sb.home / ".codex").exists()
+
+
+def test_concurrent_applies_serialise_with_unique_snapshots(ready):  # T17
+    procs = []
+    results = []
+
+    def run():
+        results.append(ready.subprocess_cli("apply"))
+
+    for _ in range(3):
+        t = threading.Thread(target=run)
+        procs.append(t)
+        t.start()
+    for t in procs:
+        t.join()
+    assert all(r.returncode == 0 for r in results), [r.stderr for r in results]
+    snaps = list((ready.arei / "state/snapshots").iterdir())
+    assert len(snaps) == 1  # the later callers waited for the lock and found nothing to do
+    assert sum("No changes." in r.stdout for r in results) == 2
+
+
+# The engine module performs only native-file writes through its own
+# ``atomic_write`` reference (journal and snapshots use other modules), so this
+# kills the process right after the first native file is replaced.
+CRASH_AFTER_FIRST_WRITE = """
+import os, arei.engine as e
+_orig = e.atomic_write
+def crashing(path, data, **kw):
+    _orig(path, data, **kw)
+    os._exit(9)
+e.atomic_write = crashing
+"""
+
+
+def test_interrupted_apply_requires_recovery_and_restores_exactly(ready):  # T22, T23
+    before = digest_tree(ready.home, skip=(".arei",))
+    p = ready.subprocess_cli("apply", prelude=CRASH_AFTER_FIRST_WRITE)
+    assert p.returncode == 9
+    assert (ready.arei / "state/journal.json").exists()
+    assert digest_tree(ready.home, skip=(".arei",)) != before  # one file was written
+    assert ready.cli("status").code == 7
+    r = ready.cli("apply")
+    assert r.code == 7 and "recover" in r.err
+    r = ready.cli("recover")
+    assert r.code == 0, r.err
+    assert digest_tree(ready.home, skip=(".arei",)) == before
+    assert not (ready.arei / "state/journal.json").exists()
+    assert ready.cli("apply").code == 0
+
+
+def test_interrupted_apply_can_be_finished_forward(ready):
+    p = ready.subprocess_cli("apply", prelude=CRASH_AFTER_FIRST_WRITE)
+    assert p.returncode == 9
+    r = ready.cli("recover", "--forward")
+    assert r.code == 0, r.err
+    assert ready.cli("status").code == 0
+
+
+def test_concurrent_native_edit_is_replanned_not_lost(ready, monkeypatch):
+    """A client rewriting its file between planning and replacement keeps its change."""
+    import arei.engine as eng
+
+    target = ready.home / ".gemini/config/mcp_config.json"
+    orig = eng.atomic_write
+    fired = {"done": False}
+
+    def racing(path, data, **kw):
+        if not fired["done"] and str(path) == str(target):
+            fired["done"] = True
+            d = json.loads(target.read_text())
+            d["mcpServers"]["raced-in"] = {"command": "y"}
+            target.write_text(json.dumps(d))
+        return orig(path, data, **kw)
+
+    monkeypatch.setattr(eng, "atomic_write", racing)
+    r = ready.cli("apply")
+    assert r.code == 0, r.err
+    d = json.loads(target.read_text())
+    assert "raced-in" in d["mcpServers"] and "exa" in d["mcpServers"]
+
+
+@requires_git
+def test_rollback_covers_workspace_files(ready):  # T25
+    proj = ready.repo("proj")
+    assert ready.cli("apply").code == 0
+    ready.add_project(proj, "web-qa")
+    assert ready.cli("apply").code == 0
+    assert (proj / ".codex/config.toml").exists()
+    r = ready.cli("rollback")
+    assert r.code == 0, r.err
+    assert not (proj / ".codex").exists() and not (proj / ".agents").exists()
+
+
+def test_semantic_rollback_keeps_later_native_changes(ready):
+    assert ready.cli("apply").code == 0
+    p = ready.home / ".claude.json"
+    d = json.loads(p.read_text())
+    d["numStartups"] = 99
+    p.write_text(json.dumps(d))
+    r = ready.cli("rollback")
+    assert r.code == 0, r.err
+    d = json.loads(p.read_text())
+    assert d["numStartups"] == 99
+    assert set(d["mcpServers"]) == {"mine"}
+
+
+def test_exact_rollback_refuses_when_files_changed_since(ready):
+    assert ready.cli("apply").code == 0
+    p = ready.home / ".claude.json"
+    d = json.loads(p.read_text())
+    d["numStartups"] = 99
+    p.write_text(json.dumps(d))
+    r = ready.cli("rollback", "--exact")
+    assert r.code == 4
+    assert ready.cli("rollback", "--exact", "--force").code == 0
+
+
+def test_restore_refuses_paths_outside_arei_targets(ready):
+    """A tampered snapshot cannot redirect writes to arbitrary files."""
+    import arei.snapshots as snaps
+
+    assert ready.cli("apply").code == 0
+    sid = json.loads((ready.arei / "state/receipt.json").read_text())["snapshot"]
+    d = ready.arei / "state/snapshots" / sid
+    m = json.loads((d / "manifest.json").read_text())
+    m["files"][0]["path"] = str(ready.home / ".ssh/authorized_keys")
+    (d / "manifest.json").write_text(json.dumps(m))
+    r = ready.cli("rollback", sid, "--exact")
+    assert r.code == 2 and "not an AREI target" in r.err
+    assert not (ready.home / ".ssh").exists()
+    assert snaps  # imported for clarity
+
+
+def test_corrupt_snapshot_payload_is_detected_before_any_write(ready):
+    assert ready.cli("apply").code == 0
+    sid = json.loads((ready.arei / "state/receipt.json").read_text())["snapshot"]
+    d = ready.arei / "state/snapshots" / sid
+    payload = sorted(p for p in d.iterdir() if p.suffix == ".bin")[0]
+    payload.write_bytes(b"tampered")
+    before = digest_tree(ready.home, skip=(".arei",))
+    r = ready.cli("rollback", "--exact")
+    assert r.code == 2 and "checksum mismatch" in r.err
+    assert digest_tree(ready.home, skip=(".arei",)) == before
+
+
+def test_lock_contention_reports_conflict(ready):
+    from arei.fsutil import FileLock
+
+    lock = FileLock(ready.arei / "state" / "arei.lock", timeout=0)
+    lock.acquire()
+    try:
+        p = ready.subprocess_cli("apply", prelude="import arei.engine as e\n_a=e.apply\ne.apply=lambda cfg, **kw: _a(cfg, **{**kw, 'lock_timeout': 0.3})")
+        assert p.returncode == 4 and "lock" in p.stderr
+    finally:
+        lock.release()
+
+
+def test_uninstall_removes_only_arei_entries(ready):
+    before = digest_tree(ready.home, skip=(".arei",))
+    assert ready.cli("apply").code == 0
+    r = ready.cli("uninstall")
+    assert r.code == 0, r.err
+    after = digest_tree(ready.home, skip=(".arei",))
+    assert set(after) == set(before)  # no files left behind or created
+    assert set(ready.json(".claude.json")["mcpServers"]) == {"mine"}
+    assert (ready.home / ".codex/config.toml").read_text().count("mcp_servers.") == 1
+    s = ready.json(".claude/settings.json")
+    assert [h["command"] for g in s["hooks"]["PreToolUse"] for h in g["hooks"]] == ["other-hook"]
+
+
+def test_home_project_gets_claude_overlay_only(ready):
+    """Regression: v2 `profile apply` from the home directory overwrote global files."""
+    ready.add_project(ready.home, "research-ml", pid="home")
+    codex_before = (ready.home / ".codex/config.toml").read_text()
+    assert ready.cli("apply").code == 0
+    assert "huggingface" in ready.json(".claude.json")["projects"][str(ready.home)]["mcpServers"]
+    cx = ready.toml(".codex/config.toml")
+    assert "huggingface" not in cx["mcp_servers"]
+    assert not (ready.home / ".agents/mcp_config.json").exists()
+    assert codex_before.splitlines()[0] == (ready.home / ".codex/config.toml").read_text().splitlines()[0]
+
+
+@requires_git
+def test_tracked_workspace_file_is_never_modified(ready):
+    proj = ready.repo("proj")
+    write(proj / ".codex/config.toml", 'model = "team"\n')
+    git(proj, "add", ".codex/config.toml")
+    git(proj, "commit", "-q", "-m", "team config")
+    ready.add_project(proj, "web-qa")
+    r = ready.cli("apply")
+    assert r.code == 0, r.err
+    assert "tracked by Git" in r.out
+    assert (proj / ".codex/config.toml").read_text() == 'model = "team"\n'
+
+
+def test_missing_project_entries_are_frozen(ready, tmp_path):
+    gone = ready.home / "gone"
+    gone.mkdir()
+    ready.add_project(gone, "research-ml")
+    assert ready.cli("apply").code == 0
+    assert "huggingface" in ready.json(".claude.json")["projects"][str(gone)]["mcpServers"]
+    import shutil
+
+    shutil.rmtree(gone)
+    r = ready.cli("apply")
+    assert r.code == 0 and "not found" in r.out
+    assert "huggingface" in ready.json(".claude.json")["projects"][str(gone)]["mcpServers"]
+
+
+def test_restricted_project_gets_no_capabilities_and_loses_owned_ones(ready):
+    proj = ready.home / "client"
+    proj.mkdir()
+    ready.add_project(proj, "research-ml", pid="client")
+    assert ready.cli("apply").code == 0
+    assert "huggingface" in ready.json(".claude.json")["projects"][str(proj)]["mcpServers"]
+    ready.add_project(proj, "restricted", pid="client")
+    r = ready.cli("apply")
+    assert r.code == 0 and "BLOCKED" in r.out
+    assert str(proj) not in ready.json(".claude.json")["projects"]
+
+
+@posix_only
+def test_credential_files_written_owner_only(ready):
+    os.chmod(ready.home / ".claude.json", 0o644)
+    assert ready.cli("apply").code == 0
+    assert (ready.home / ".claude.json").stat().st_mode & 0o077 == 0
+    assert (ready.home / ".claude/settings.json").stat().st_mode & 0o777 in (0o644, 0o600)
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="symlink semantics")
+def test_symlinked_native_file_is_written_through(ready):
+    """A target that is a symlink (shared config between account wrappers) stays a symlink."""
+    cfg = ready.home / ".gemini/config/mcp_config.json"
+    real = ready.home / "shared/mcp_config.json"
+    real.parent.mkdir()
+    cfg.rename(real)
+    cfg.symlink_to(real)
+    assert ready.cli("apply").code == 0
+    assert cfg.is_symlink()
+    assert "exa" in json.loads(real.read_text())["mcpServers"]
+
+
+# ----------------------------------------------------------------- canary regressions (live-data rehearsal)
+
+
+@requires_git
+@posix_only
+def test_semantic_rollback_restores_original_file_modes(ready):
+    proj = ready.repo("proj")
+    exclude = proj / ".git/info/exclude"
+    exclude.write_text("# user patterns\n*.log\n")
+    os.chmod(exclude, 0o644)
+    write(proj / ".codex/config.toml", '[mcp_servers.mine]\ncommand = "mine"\n')
+    os.chmod(proj / ".codex/config.toml", 0o644)
+    before = {p: (p.read_bytes(), p.stat().st_mode & 0o777) for p in (exclude, proj / ".codex/config.toml")}
+    ready.add_project(proj, "web-qa")
+    assert ready.cli("apply").code == 0
+    assert (proj / ".codex/config.toml").stat().st_mode & 0o777 == 0o600  # tightened while AREI owns entries
+    assert exclude.stat().st_mode & 0o777 == 0o644  # repository metadata keeps its mode
+    assert ready.cli("rollback").code == 0
+    assert {p: (p.read_bytes(), p.stat().st_mode & 0o777) for p in before} == before
+
+
+def test_rollback_restores_a_deleted_file_byte_for_byte(ready):
+    proj = ready.home / "proj"
+    proj.mkdir()
+    ready.add_project(proj, "web-qa")
+    assert ready.cli("apply").code == 0
+    f = proj / ".agents/mcp_config.json"
+    # Same entries, formatting AREI would not produce (as v2 or a client might leave it).
+    doc = json.loads(f.read_text())
+    original = json.dumps({"mcpServers": {k: dict(reversed(list(v.items()))) for k, v in doc["mcpServers"].items()}}, indent=4).encode()
+    f.write_bytes(original)
+    assert ready.cli("status").code == 0  # same values: no drift
+    ready.add_project(proj, "scholarly-writing")  # no domain servers left: the file is deleted
+    assert ready.cli("apply").code == 0
+    assert not f.exists()
+    assert ready.cli("rollback").code == 0
+    assert f.read_bytes() == original
+
+
+def test_exact_restore_of_older_snapshot_after_later_ones_are_undone(ready):
+    assert ready.cli("apply").code == 0
+    first = json.loads((ready.arei / "state/receipt.json").read_text())["snapshot"]
+    ready.edit_yaml("profiles/core.yaml", lambda d: d.update(mcps=[m for m in d["mcps"] if m != "exa"]))
+    assert ready.cli("apply").code == 0
+    r = ready.cli("rollback", "--exact", first)
+    assert r.code == 4 and "has not been rolled back" in r.err  # the second apply is still in effect
+    assert ready.cli("rollback").code == 0  # undo the second apply (semantic)
+    r = ready.cli("rollback", "--exact", first)
+    assert r.code == 0, r.err  # every later transaction is undone and the files are as `first` wrote them
+
+
+def test_migration_snapshots_are_never_pruned(ready):
+    from arei.snapshots import list_snapshots, prune
+
+    snaps = ready.arei / "state/snapshots"
+    for i in range(3):
+        ready.edit_yaml("profiles/core.yaml", lambda d, i=i: d.update(description=f"rev {i}"))
+        assert ready.cli("apply").code in (0,)
+    ids = [s for s, _ in list_snapshots(snaps)]
+    marker = snaps / ids[0] / "SNAPSHOT"
+    marker.write_text(marker.read_text().replace(" apply", " migrate"))
+    prune(snaps, 1, set())
+    left = [s for s, _ in list_snapshots(snaps)]
+    assert ids[0] in left and ids[-1] in left

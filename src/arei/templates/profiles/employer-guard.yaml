@@ -1,0 +1,8 @@
+schema_version: 3
+name: employer-guard
+description: >-
+  Accident guard for employer work: blocks personal model-hub and cloud MCPs.
+  This is NOT isolation; see docs/restricted-work.md.
+mcps: []
+blocked_mcps: [huggingface]
+skills: []

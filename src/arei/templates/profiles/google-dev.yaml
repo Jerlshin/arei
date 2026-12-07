@@ -1,0 +1,5 @@
+schema_version: 3
+name: google-dev
+description: Google Developer Knowledge API documentation
+mcps: [google-developer-knowledge]
+skills: []

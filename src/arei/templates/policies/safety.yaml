@@ -1,0 +1,16 @@
+# Accident guard rules (schema v3). Defence in depth only: a command-pattern
+# check is easy to bypass and is not a security boundary.
+schema_version: 3
+zone_command_blocks: true
+# Documentation of the native permission modes you chose; AREI never writes these.
+execution_defaults: {}
+catastrophic_denies:
+  - id: no-root-or-home-rm
+    description: Deletion of /, ~ or the home directory
+    regex: '(^|[;&|(]\s*)(sudo\s+(-\S+\s+)*)?rm\s+(-[a-zA-Z-]+\s+)+(/|~|\$HOME|\$\{HOME\}|${HOME})/?\*?(\s|$|;)'
+  - id: no-force-push-main
+    description: Force-push to main or master
+    regex: '\bgit\s+push\b.*(--force|-f\b).*\b(main|master)\b|\bgit\s+push\b.*\b(main|master)\b.*(--force|-f\b)'
+  - id: no-age-key-exfil
+    description: Printing or sending the private age key, OAuth tokens or AWS credentials
+    regex: '\b(cat|head|tail|less|more|pbcopy|curl|nc)\b.*(\.config/sops/age/keys\.txt|oauth_token|\.aws/credentials)'

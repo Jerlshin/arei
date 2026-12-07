@@ -1,0 +1,34 @@
+# Trust zones (schema v3). A path belongs to the zone with the longest matching prefix.
+#
+# classification:
+#   standard   - full access; the zone only scopes memory search.
+#   guarded    - full access plus application-level accident guards (MCP blocks,
+#                command-pattern hook). NOT isolation: agents still run as you,
+#                with your files, network and credentials.
+#   restricted - requires an enforced isolation backend. AREI configures no
+#                capabilities for such projects and `arei run` refuses to launch
+#                them on platforms without one (fails closed).
+schema_version: 3
+default_zone: global-infra
+# Zones whose memories are searchable when the working directory is exactly ~.
+home_memory_visibility: []
+zones:
+  global-infra:
+    classification: standard
+    description: Home directory and agent infrastructure
+    paths: ["${HOME}"]
+    memory_visibility: [global-infra]
+
+  # Example: employer work with accident guards (full access, not isolated).
+  # employer:
+  #   classification: guarded
+  #   paths: ["${HOME}/work/employer"]
+  #   memory_visibility: [employer, global-infra]
+  #   blocked_commands: [gpu-run, colab]
+  #   blocked_mcps: [huggingface]
+
+  # Example: restricted work (AREI refuses to configure or launch it).
+  # restricted-client:
+  #   classification: restricted
+  #   paths: ["${HOME}/work/restricted"]
+  #   memory_visibility: [restricted-client]

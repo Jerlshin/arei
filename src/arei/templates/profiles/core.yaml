@@ -1,0 +1,5 @@
+schema_version: 3
+name: core
+description: Always-on global baseline (Core 6 MCP servers)
+mcps: [repowise, github, arxiv, openalex, exa, context7]
+skills: []

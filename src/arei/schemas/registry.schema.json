@@ -1,0 +1,322 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Jerlshin/arei/schemas/registry.schema.json",
+  "title": "AREI MCP registry",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "servers"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 3
+    },
+    "servers": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/server"
+      }
+    }
+  },
+  "$defs": {
+    "stringMap": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_.-]+$"
+      },
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "varList": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Z][A-Z0-9_]*$"
+      },
+      "uniqueItems": true
+    },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tier",
+        "transport"
+      ],
+      "properties": {
+        "tier": {
+          "enum": [
+            "core",
+            "profile"
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "profiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "transport": {
+          "enum": [
+            "stdio",
+            "http"
+          ]
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "$ref": "#/$defs/stringMap"
+        },
+        "optional_env": {
+          "$ref": "#/$defs/stringMap"
+        },
+        "codex_env_vars": {
+          "$ref": "#/$defs/varList"
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^https://[^\\s]+$"
+        },
+        "headers": {
+          "$ref": "#/$defs/stringMap"
+        },
+        "optional_headers": {
+          "$ref": "#/$defs/stringMap"
+        },
+        "auth": {
+          "enum": [
+            "none",
+            "header",
+            "env",
+            "oauth"
+          ]
+        },
+        "enabled_when_secrets_present": {
+          "$ref": "#/$defs/varList"
+        },
+        "provenance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source"
+          ],
+          "properties": {
+            "source": {
+              "enum": [
+                "npm",
+                "pypi",
+                "local",
+                "remote"
+              ]
+            },
+            "package": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "publisher": {
+              "type": "string"
+            },
+            "data_destination": {
+              "type": "string"
+            },
+            "notes": {
+              "type": "string"
+            }
+          }
+        },
+        "healthcheck": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "timeout_sec": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "min_tools": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "expected_tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "adapters": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "codex": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled_tools": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true
+                },
+                "disabled_tools": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true
+                },
+                "startup_timeout_sec": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "tool_timeout_sec": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "default_tools_approval_mode": {
+                  "enum": [
+                    "auto",
+                    "prompt",
+                    "writes",
+                    "approve"
+                  ]
+                },
+                "enabled": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "claude_profiles": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "env_overrides": {
+                    "$ref": "#/$defs/stringMap"
+                  }
+                }
+              }
+            },
+            "antigravity": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabledTools": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true
+                },
+                "disabledTools": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "transport": {
+                "const": "stdio"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "command"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "url"
+                  ]
+                },
+                {
+                  "required": [
+                    "headers"
+                  ]
+                },
+                {
+                  "required": [
+                    "optional_headers"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "transport": {
+                "const": "http"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "url"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "command"
+                  ]
+                },
+                {
+                  "required": [
+                    "args"
+                  ]
+                },
+                {
+                  "required": [
+                    "env"
+                  ]
+                },
+                {
+                  "required": [
+                    "optional_env"
+                  ]
+                },
+                {
+                  "required": [
+                    "codex_env_vars"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

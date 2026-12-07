@@ -1,0 +1,120 @@
+# MCP server registry (schema v3).
+# Credentials are ${VAR} references resolved from the SOPS vault at apply time.
+# Launchers are pinned to exact versions; bump them deliberately (docs/update.md).
+schema_version: 3
+servers:
+  repowise:
+    tier: core
+    transport: stdio
+    command: repowise
+    args: ["mcp"]
+    auth: none
+    provenance: {source: pypi, package: repowise, data_destination: local index; optional LLM provider configured in repowise}
+    healthcheck: {timeout_sec: 15, min_tools: 5}
+    adapters:
+      codex: {startup_timeout_sec: 60.0}
+
+  github:
+    tier: core
+    transport: http
+    url: https://api.githubcopilot.com/mcp/
+    headers:
+      Authorization: "Bearer ${GITHUB_MCP_PAT}"
+      # Optional hardening: hide destructive tools from every client.
+      # X-MCP-Exclude-Tools: "delete_repository"
+    auth: header
+    provenance: {source: remote, publisher: GitHub, data_destination: api.githubcopilot.com}
+    healthcheck: {timeout_sec: 15, min_tools: 20}
+    adapters:
+      codex:
+        enabled_tools: [get_me, search_repositories, search_code, get_file_contents, list_branches, list_commits,
+                        get_commit, list_issues, issue_read, issue_write, add_issue_comment, list_pull_requests,
+                        pull_request_read, create_pull_request, merge_pull_request, search_pull_requests]
+
+  arxiv:
+    tier: core
+    transport: stdio
+    command: uvx
+    args: ["arxiv-mcp-server==0.8.2"]
+    auth: none
+    provenance: {source: pypi, package: arxiv-mcp-server, version: 0.8.2, data_destination: export.arxiv.org}
+    healthcheck: {timeout_sec: 25, min_tools: 10}
+
+  openalex:
+    tier: core
+    transport: http
+    url: https://mcp.openalex.org/mcp
+    auth: oauth
+    provenance: {source: remote, publisher: OurResearch, data_destination: mcp.openalex.org, notes: "OAuth (dynamic client registration) handled by each client"}
+
+  exa:
+    tier: core
+    transport: http
+    url: https://mcp.exa.ai/mcp
+    auth: none
+    provenance: {source: remote, publisher: Exa, data_destination: mcp.exa.ai}
+    healthcheck: {timeout_sec: 15, min_tools: 2}
+
+  context7:
+    tier: core
+    transport: stdio
+    command: npx
+    args: ["-y", "@upstash/context7-mcp@4.9.7"]
+    auth: none
+    provenance: {source: npm, package: "@upstash/context7-mcp", version: 4.9.7, publisher: Upstash, data_destination: context7.com}
+    healthcheck: {timeout_sec: 25, min_tools: 2}
+
+  huggingface:
+    tier: profile
+    profiles: [research-ml]
+    transport: http
+    url: https://huggingface.co/mcp
+    optional_headers:
+      Authorization: "Bearer ${HF_TOKEN}"
+    auth: header
+    provenance: {source: remote, publisher: Hugging Face, data_destination: huggingface.co}
+    healthcheck: {timeout_sec: 15, min_tools: 3}
+
+  playwright:
+    tier: profile
+    profiles: [web-qa]
+    transport: stdio
+    command: npx
+    args: ["-y", "@playwright/mcp@0.0.86", "--caps=testing"]
+    auth: none
+    provenance: {source: npm, package: "@playwright/mcp", version: 0.0.86, publisher: Microsoft, data_destination: local browser}
+    healthcheck: {timeout_sec: 25, min_tools: 20}
+
+  tavily:
+    tier: profile
+    profiles: [web-qa, deep-web]
+    transport: stdio
+    command: npx
+    args: ["-y", "tavily-mcp@0.2.22"]
+    env:
+      TAVILY_API_KEY: "${TAVILY_API_KEY}"
+      DEFAULT_PARAMETERS: '{"search_depth":"basic","max_results":10}'
+    auth: env
+    provenance: {source: npm, package: tavily-mcp, version: 0.2.22, publisher: Tavily, data_destination: api.tavily.com}
+    healthcheck: {timeout_sec: 25, min_tools: 4}
+
+  aws-mcp:
+    tier: profile
+    profiles: [aws-cloud]
+    transport: stdio
+    command: uvx
+    args: ["mcp-proxy-for-aws==2.0.0", "https://aws-mcp.us-east-1.api.aws/mcp", "--metadata", "INSTALL_SOURCE=aws-cli"]
+    auth: env
+    provenance: {source: pypi, package: mcp-proxy-for-aws, version: 2.0.0, publisher: AWS, data_destination: aws-mcp.us-east-1.api.aws, notes: "uses the local AWS credential chain"}
+    healthcheck: {timeout_sec: 25, min_tools: 5}
+
+  google-developer-knowledge:
+    tier: profile
+    profiles: [google-dev]
+    enabled_when_secrets_present: [DEVELOPERKNOWLEDGE_API_KEY]
+    transport: http
+    url: https://developerknowledge.googleapis.com/mcp
+    headers:
+      X-Goog-Api-Key: "${DEVELOPERKNOWLEDGE_API_KEY}"
+    auth: header
+    provenance: {source: remote, publisher: Google, data_destination: developerknowledge.googleapis.com}

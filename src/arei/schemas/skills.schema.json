@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Jerlshin/arei/schemas/skills.schema.json",
+  "title": "AREI skill registry",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "canonical_dir"],
+  "properties": {
+    "schema_version": {"const": 3},
+    "canonical_dir": {"type": "string"},
+    "mirrors": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "custom_skills": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": {"type": "string"},
+          "source": {"type": "string"},
+          "role": {"type": "string"}
+        }
+      }
+    }
+  }
+}

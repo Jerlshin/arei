@@ -1,0 +1,5 @@
+schema_version: 3
+name: web-qa
+description: Browser automation, end-to-end verification and web extraction
+mcps: [playwright, tavily]
+skills: []

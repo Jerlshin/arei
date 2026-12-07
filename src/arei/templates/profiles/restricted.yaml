@@ -1,0 +1,8 @@
+schema_version: 3
+name: restricted
+description: >-
+  Marks a project as restricted work. AREI refuses to configure or launch it
+  unless an enforced isolation backend is available (fails closed).
+mcps: []
+restricted: true
+skills: []
