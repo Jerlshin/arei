@@ -2,7 +2,7 @@
 
 ## Platforms
 
-Each row states how it was established. *CI* means the full test suite runs on every push and pull request on GitHub-hosted runners (Python 3.11, 3.12 and 3.13). *Live* means a real installation with real clients and credentials was migrated, applied, probed and rolled back.
+Each row states how it was established. *CI* means the full test suite runs on every push and pull request on GitHub-hosted runners (`ubuntu-latest`, `macos-latest` on Apple silicon, `windows-latest`; Python 3.11, 3.12 and 3.13). *Live* means a real installation with real clients and credentials was migrated, applied, probed and rolled back.
 
 | Capability | macOS (Apple silicon) | Linux (x86-64) | Windows (native) | WSL |
 |---|---|---|---|---|

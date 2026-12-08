@@ -18,6 +18,8 @@ The suite needs no credentials, network access or installed agents. Every test b
 | `test_migrate.py` | v2 → v3 conversion, snapshots, `--config-only`, the first apply after migration, secondary homes. |
 | `test_probe.py` | MCP probing against a fake stdio server and an HTTP server with bearer authentication: pagination, health thresholds, tool calls, unauthorised and unreachable states. |
 
+On Windows, nine tests that assert POSIX file modes are skipped (Windows files inherit directory ACLs instead); everything else, including the vault, locking, rollback and hook tests, runs on all three platforms.
+
 Vault tests need `sops` and `age`. Locally they are skipped when the tools are missing; with `AREI_REQUIRE_SOPS=1` (set in CI) they fail instead, so CI can never pass by skipping them.
 
 ## Continuous integration
