@@ -9,7 +9,7 @@
 
 If you use several coding agents, each keeps its own MCP server list, hook configuration, rules file and skills directory — in different formats, in different places, per user and per project. Keeping them consistent by hand drifts; keeping them consistent with ad-hoc scripts tends to overwrite settings the agents wrote themselves, leak credentials into project folders, and leave half-applied states behind.
 
-AREI (*Agentic Research & Engineering Infrastructure*) is a single command-line tool that keeps all of that in step from one configuration directory:
+AREI (**Agentic Research & Engineering Infrastructure**) is a single command-line tool that keeps all of that in step from one configuration directory:
 
 - **MCP servers** — a registry of servers grouped into profiles, rendered into each client's native format (JSON for Claude Code and Antigravity, TOML for Codex), globally and per project.
 - **Credentials** — kept in a [SOPS](https://github.com/getsops/sops) + [age](https://age-encryption.org) vault and delivered according to scope: values only in owner-only user-level files; environment-variable *references* in project folders.
