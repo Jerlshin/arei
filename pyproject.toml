@@ -3,6 +3,8 @@ name = "arei"
 version = "3.0.0"
 description = "Declarative, transactional capability manager for Claude Code, OpenAI Codex and Google Antigravity agents"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "Jerlshin" }]
 classifiers = [
@@ -34,19 +36,21 @@ arei-safety-hook = "arei.safety_hook:main"
 
 [project.urls]
 Repository = "https://github.com/Jerlshin/arei"
+Documentation = "https://github.com/Jerlshin/arei/tree/main/docs"
+Changelog = "https://github.com/Jerlshin/arei/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = ["pytest>=8,<9", "ruff==0.17.6"]
 
 [build-system]
-requires = ["hatchling>=1.25,<2"]
+requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/arei"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/arei", "tests", "docs", "scripts", "README.md", "CHANGELOG.md", "SECURITY.md", "CONTRIBUTING.md"]
+include = ["src/arei", "tests", "docs", "scripts", "README.md", "CHANGELOG.md", "SECURITY.md", "CONTRIBUTING.md", "LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

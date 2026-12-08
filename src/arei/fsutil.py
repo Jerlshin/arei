@@ -13,7 +13,7 @@ Guarantees and limits (documented in docs/architecture.md):
   (Windows). The OS releases the lock if the holder dies, so there is no stale
   lock file to clean up.
 * Nothing here makes several files change atomically together; that is the
-  job of the journal in :mod:`arei.txn`.
+  job of the journal in :mod:`arei.state` and :mod:`arei.engine`.
 """
 
 from __future__ import annotations

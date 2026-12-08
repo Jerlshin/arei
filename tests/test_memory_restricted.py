@@ -112,25 +112,51 @@ def test_unrestricted_launch_runs_with_zone_env(ready):
     assert p.returncode == 0 and p.stdout.strip() == "global-infra"
 
 
+@posix_only
 def test_os_user_backend_checks(restricted):
     from arei.restricted import classify, verify_isolation
 
+    personal = restricted.home / "personal-home"
+    personal.mkdir()
     restricted.edit_yaml("policies/trust-zones.yaml", lambda d: d["zones"]["client"].update(
-        isolation={"backend": "os-user", "user": "clientwork"}))
+        isolation={"backend": "os-user", "user": "clientwork", "protected_paths": [str(personal)]}))
     cfg = load_config(restricted.arei)
     v = classify(cfg, restricted.home / "Client")
     assert v.restricted
-    # Wrong account and readable personal files: refused.
-    problems = verify_isolation(cfg, v, current_user="me", readable=lambda p: True)
+    # Wrong account and personal files readable: refused, with both reasons.
+    problems = verify_isolation(cfg, v, current_user="me")
     assert any("must run as OS account 'clientwork'" in p for p in problems) and any("readable" in p for p in problems)
-    # Right account but personal config readable: still refused.
-    assert verify_isolation(cfg, v, current_user="clientwork", readable=lambda p: True)
-    # Right account, personal files unreadable: verified.
-    assert verify_isolation(cfg, v, current_user="clientwork", readable=lambda p: False) == []
+    # Right account, but the personal home is really readable (checked with access(2), not mocked): refused.
+    assert any("readable" in p for p in verify_isolation(cfg, v, current_user="clientwork"))
+    # Right account and the personal home unreadable: verified.
+    os.chmod(personal, 0o000)
+    try:
+        if os.access(personal, os.R_OK):  # running as root: permissions do not apply
+            pytest.skip("access checks are bypassed for this user")
+        assert verify_isolation(cfg, v, current_user="clientwork") == []
+    finally:
+        os.chmod(personal, 0o700)
+
+
+def test_os_user_backend_requires_protected_paths(restricted):
+    restricted.edit_yaml("policies/trust-zones.yaml", lambda d: d["zones"]["client"].update(
+        isolation={"backend": "os-user", "user": "clientwork"}))
+    assert restricted.cli("validate").code == 2
+
+
+def test_os_user_backend_is_unsupported_on_windows(restricted, monkeypatch):
+    from arei import restricted as r
+
+    restricted.edit_yaml("policies/trust-zones.yaml", lambda d: d["zones"]["client"].update(
+        isolation={"backend": "os-user", "user": "clientwork", "protected_paths": ["~/nothing"]}))
+    cfg = load_config(restricted.arei)
+    monkeypatch.setattr(r, "IS_WINDOWS", True)
+    problems = r.verify_isolation(cfg, r.classify(cfg, restricted.home / "Client"), current_user="clientwork")
+    assert problems and "unsupported on this platform" in problems[0]
 
 
 def test_isolation_only_allowed_on_restricted_zones(ready):
-    ready.edit_yaml("policies/trust-zones.yaml", lambda d: d["zones"]["global-infra"].update(isolation={"backend": "os-user", "user": "x"}))
+    ready.edit_yaml("policies/trust-zones.yaml", lambda d: d["zones"]["global-infra"].update(isolation={"backend": "os-user", "user": "x", "protected_paths": ["~/x"]}))
     assert ready.cli("validate").code == 2
 
 

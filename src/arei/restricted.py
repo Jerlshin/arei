@@ -56,15 +56,6 @@ def classify(cfg: Config, cwd: Path) -> Verdict:
     return Verdict(bool(reasons), zone, proj.id if proj else None, reasons)
 
 
-def _default_protected(cfg: Config) -> list[Path]:
-    paths = [cfg.root]
-    if cfg.secrets.vault_file:
-        paths.append(cfg.secrets.vault_file)
-    if cfg.secrets.age_key_file:
-        paths.append(cfg.secrets.age_key_file)
-    return paths
-
-
 def verify_isolation(cfg: Config, verdict: Verdict, *, current_user: str | None = None, readable=None) -> list[str]:
     """Return problems; empty means the backend verified."""
     readable = readable or (lambda p: os.access(p, os.R_OK))
@@ -74,6 +65,9 @@ def verify_isolation(cfg: Config, verdict: Verdict, *, current_user: str | None 
         return ["no isolation backend is configured for this zone (zones.<name>.isolation)"]
     if iso.get("backend") != "os-user":
         return [f"unknown isolation backend {iso.get('backend')!r}"]
+    if IS_WINDOWS:
+        # os.access() ignores Windows ACLs, so unreadability cannot be verified here.
+        return ["the os-user backend cannot verify file access control on Windows; restricted work is unsupported on this platform"]
     problems = []
     want = iso.get("user")
     if not want:
@@ -86,7 +80,11 @@ def verify_isolation(cfg: Config, verdict: Verdict, *, current_user: str | None 
         problems.append("cannot determine the current OS account")
     elif want and me != want:
         problems.append(f"restricted work must run as OS account '{want}', not '{me}'")
-    protected = [expand_path(p) for p in iso.get("protected_paths") or []] or _default_protected(cfg)
+    # The paths to protect belong to the *personal* account (its home, vault, age key, agent
+    # state); this account's own configuration cannot name them, so they must be listed.
+    protected = [expand_path(p) for p in iso.get("protected_paths") or []]
+    if not protected:
+        problems.append("isolation.protected_paths must list the personal account's sensitive paths (for example its home directory)")
     for p in protected:
         try:
             exists = p.exists()

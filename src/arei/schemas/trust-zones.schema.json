@@ -72,7 +72,9 @@
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "backend"
+              "backend",
+              "user",
+              "protected_paths"
             ],
             "description": "Enforced isolation backend for restricted zones. Without one, AREI refuses restricted launches.",
             "properties": {
@@ -92,7 +94,8 @@
                   "type": "string",
                   "minLength": 1
                 },
-                "description": "Paths that must NOT be readable from the restricted account (defaults: the AREI config dir, vault and age identity of the personal account)"
+                "description": "Paths that must NOT be readable from the restricted account (defaults: the AREI config dir, vault and age identity of the personal account)",
+                "minItems": 1
               }
             }
           }

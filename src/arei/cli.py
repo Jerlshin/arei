@@ -468,7 +468,7 @@ def cmd_eval(args) -> int:
 
 
 def cmd_uninstall(args) -> int:
-    """Remove everything AREI owns from native files; config and vault stay unless --purge-config."""
+    """Remove AREI-owned entries and rules links from native files; config, vault, snapshots and skill mirrors stay."""
     from .desired import DesiredState
     from .engine import describe, execute, load_secrets, make_plan
     from .linkage import rules_status

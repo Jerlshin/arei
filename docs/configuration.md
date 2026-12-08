@@ -1,0 +1,161 @@
+# Configuration reference
+
+The configuration directory (default `~/.arei`; override with `$AREI_HOME` or `arei --config DIR`) holds plain YAML validated by the JSON Schemas in [`src/arei/schemas`](../src/arei/schemas). Every file carries `schema_version: 3`. Paths may use `~` and `${HOME}`.
+
+```
+manifest.yaml               client targets, secrets backend, snapshot settings, global profile
+registry/mcps.yaml          MCP server definitions
+registry/skills.yaml        skill directory and mirrors
+profiles/*.yaml             named sets of servers and skills
+projects.yaml               registered projects and their profiles
+policies/trust-zones.yaml   zones: paths, classification, memory visibility, blocks
+policies/safety.yaml        accident-guard hook rules
+rules/AGENTS.md             shared rules file linked into every client
+secrets/.sops.yaml          SOPS creation rules (age recipients)
+secrets/secrets.sops.yaml   the encrypted vault
+memory/global/              global memory notes
+evals/                      your own evaluation scripts (`arei eval`)
+state/                      ledger, journal, receipt, snapshots, lock (never commit)
+```
+
+## manifest.yaml
+
+```yaml
+schema_version: 3
+name: arei
+global_profile: core              # servers every client gets everywhere
+execution_mode: full-access-with-catastrophic-guardrails   # describes your posture; AREI never changes permission modes
+secrets:
+  backend: sops-age               # or: none
+  vault_file: secrets/secrets.sops.yaml
+  sops_config: secrets/.sops.yaml
+  age_key_file: ~/.config/sops/age/keys.txt
+snapshots:
+  encryption: age                 # or: none (owner-only plaintext)
+  retain: 20                      # apply snapshots kept; migration snapshots are never pruned
+targets:
+  claude_code:
+    profiles:                     # one entry per Claude Code configuration directory
+      - name: default
+        config: ~/.claude.json
+        settings: ~/.claude/settings.json
+        rules: ~/.claude/CLAUDE.md
+  codex:
+    config: ~/.codex/config.toml
+    hooks: ~/.codex/hooks.json
+    rules: ~/.codex/AGENTS.md
+  antigravity:
+    config: ~/.gemini/config/mcp_config.json
+    hooks: ~/.gemini/config/hooks.json
+    rules: ~/.gemini/GEMINI.md
+    workspace_mcp: true           # write <project>/.agents/mcp_config.json
+memory:
+  global_dir: memory/global
+```
+
+Remove a client's block to stop managing it (run `arei uninstall` first if AREI already wrote to it). A target whose files and directories do not exist is skipped with a note.
+
+## registry/mcps.yaml
+
+```yaml
+servers:
+  github:
+    tier: core
+    transport: http                       # http | stdio
+    url: https://api.githubcopilot.com/mcp/
+    headers:
+      Authorization: "Bearer ${GITHUB_MCP_PAT}"
+    auth: header                          # none | header | env | oauth
+    provenance: {source: remote, publisher: GitHub, data_destination: api.githubcopilot.com}
+    healthcheck: {timeout_sec: 15, min_tools: 20, expected_tools: [get_me]}
+    adapters:
+      codex:
+        enabled_tools: [get_me, search_code]
+
+  arxiv:
+    transport: stdio
+    command: uvx
+    args: ["arxiv-mcp-server==0.8.2"]
+    env: {}                               # values may reference ${VAULT_KEY}
+    auth: none
+```
+
+- `${NAME}` references resolve from the vault at apply time. A server whose required credentials are missing is skipped with a diagnostic instead of being written half-configured.
+- `auth: oauth` servers are written without credentials; each client performs its own OAuth flow.
+- `healthcheck` drives `arei probe`: `min_tools` and `expected_tools` decide *healthy*.
+- `adapters.<client>` holds client-specific fields (for example Codex `enabled_tools`, `startup_timeout_sec`); `adapters.claude_profiles` limits a server to named Claude targets.
+
+## profiles/*.yaml
+
+```yaml
+schema_version: 3
+name: research-ml
+description: ML experimentation and model hub
+mcps: [huggingface]
+skills: []
+# blocked_mcps: [...]     servers this profile removes
+# restricted: true        marks projects using it as restricted work
+```
+
+Bundled profiles: `core` (the global baseline: repowise, github, arxiv, openalex, exa, context7), `research-ml`, `scholarly-writing`, `web-qa`, `deep-web`, `aws-cloud`, `google-dev`, `employer-guard`, `restricted`. `arei profile list` and `arei profile show NAME` show the effective sets.
+
+## projects.yaml
+
+```yaml
+schema_version: 3
+projects:
+  - id: paper
+    path: ${HOME}/research/paper
+    profiles: [research-ml, scholarly-writing]
+    worktrees: registered            # registered (default) | all
+    workspace_credentials: reference # reference (default) | local-file
+```
+
+- `worktrees: all` also writes Codex/Antigravity workspace files into every linked worktree of the repository.
+- `workspace_credentials: local-file` writes credential values into the project's owner-only, Git-excluded workspace files, for clients that cannot read environment references. Allowed only in `standard` zones; `doctor` warns about it.
+
+## policies/trust-zones.yaml
+
+```yaml
+schema_version: 3
+default_zone: global-infra
+home_memory_visibility: [research, personal]   # zones searchable when the working directory is exactly ~
+zones:
+  global-infra:
+    classification: standard
+    paths: ["${HOME}"]
+    memory_visibility: [global-infra]
+  research:
+    classification: standard
+    paths: ["${HOME}/research"]
+    memory_visibility: [research, global-infra]
+  employer:
+    classification: guarded            # accident guards; NOT isolation
+    paths: ["${HOME}/work/employer"]
+    memory_visibility: [employer, global-infra]
+    blocked_mcps: [huggingface]
+    blocked_commands: [gpu-run, colab]
+```
+
+A path belongs to the zone with the longest matching prefix. `arei zones` lists zones; `arei zones PATH` shows the zone of a path. Classifications are explained in [Security model](security.md#trust-zones-are-accident-guards); the `isolation` block for restricted zones in [Restricted work](restricted-work.md).
+
+## policies/safety.yaml
+
+```yaml
+schema_version: 3
+zone_command_blocks: true          # apply zones' blocked_commands in the hook
+catastrophic_denies:
+  - id: no-force-push-main
+    description: Force-push to main or master
+    regex: '\bgit\s+push\b.*(--force|-f\b).*\b(main|master)\b'
+```
+
+Rules are Python regular expressions matched against the shell command an agent is about to run. Test changes with `arei hooks test`.
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `AREI_HOME` | Configuration directory (default `~/.arei`). |
+| `AREI_REAL_HOME` | Overrides the detected home directory (tests and unusual layouts). AREI otherwise uses the account's real home, so wrappers that change `$HOME` do not redirect it. |
+| `AREI_ZONE`, `AREI_PROJECT`, `AREI_RESTRICTED` | Set by `arei run` for the launched command. |
