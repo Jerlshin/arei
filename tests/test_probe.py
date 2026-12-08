@@ -80,11 +80,15 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):  # noqa: N802
+        # Read the body before any response, as real servers do: closing a socket with unread
+        # request data makes Windows send a TCP reset that can overtake the 401.
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if self.headers.get("Authorization") != self.token:
             self.send_response(401)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        msg = json.loads(raw)
         if "id" not in msg:
             self.send_response(202)
             self.end_headers()
