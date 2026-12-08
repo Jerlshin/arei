@@ -9,6 +9,8 @@ import threading
 import pytest
 from conftest import IS_WINDOWS, digest_tree, git, posix_only, requires_git, write
 
+from arei.paths import runs_executable
+
 
 def test_dry_run_writes_nothing_and_creates_no_state(ready):  # T01
     before = digest_tree(ready.home)
@@ -36,7 +38,7 @@ def test_apply_preserves_unmanaged_content(ready):  # T02, T14
     settings = ready.json(".claude/settings.json")
     assert settings["permissions"] == {"allow": ["Bash(ls:*)"]}
     cmds = [h["command"] for g in settings["hooks"]["PreToolUse"] for h in g["hooks"]]
-    assert "other-hook" in cmds and any(c.endswith("arei-safety-hook") for c in cmds)
+    assert "other-hook" in cmds and any(runs_executable(c, "arei-safety-hook") for c in cmds)
     agy = ready.json(".gemini/config/mcp_config.json")
     assert "user-agy" in agy["mcpServers"] and "exa" in agy["mcpServers"]
 
@@ -71,6 +73,20 @@ def test_snapshots_are_owner_only_and_encrypted_or_private(ready):
         assert (d.stat().st_mode & 0o777) == 0o700
         for f in d.iterdir():
             assert (f.stat().st_mode & 0o777) == 0o600
+
+
+def test_crlf_native_files_are_edited_without_false_invariant_failures(ready):
+    # Windows editors write CRLF; a CRLF multi-line string once made the invariant proof compare
+    # two different parsers' views of the same text and refuse every apply.
+    cx = ready.home / ".codex/config.toml"
+    cx.write_bytes(cx.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    r = ready.cli("apply")
+    assert r.code == 0, r.err
+    data = cx.read_bytes()
+    assert b'# user comment\r\nmodel = "gpt-5"\r\nnote = """first\r\n\r\n\r\nlast"""' in data
+    assert ready.toml(".codex/config.toml")["note"] == "first\n\n\nlast"
+    assert "repowise" in ready.toml(".codex/config.toml")["mcp_servers"]
+    assert ready.cli("apply").code == 0
 
 
 def test_conflict_on_unowned_same_name_entry_then_adopt(ready):  # T15 (v3 semantics)

@@ -257,7 +257,7 @@ def plan_file(ft: FileTarget, record: dict | None, current: bytes | None, *, ado
     if current is None and not new_entries and after is not None and _is_empty(ft.adapter, adapter.plain(doc)):
         after = None
     if after is not None and after != current:
-        _verify_invariant(ft, adapter, before_plain, after, touched)
+        _verify_invariant(ft, adapter, before_plain, current, after, touched)
     rec_out = None
     if new_entries or (after is not None and record):
         rec_out = {"adapter": ft.adapter, "client": ft.client, "scope": ft.scope, "label": ft.label,
@@ -267,8 +267,14 @@ def plan_file(ft: FileTarget, record: dict | None, current: bytes | None, *, ado
     return FilePlan(ft, current, after, changes, conflicts, rec_out)
 
 
-def _verify_invariant(ft: FileTarget, adapter, before_plain: Any, after: bytes, touched: list[Locator]) -> None:
+def _verify_invariant(ft: FileTarget, adapter, before_plain: Any, current: bytes | None, after: bytes,
+                      touched: list[Locator]) -> None:
+    # Both sides go through the same strict parser: the editing parser and the validating
+    # parser may legitimately disagree on representation (tomlkit keeps CRLF inside
+    # multi-line strings, tomllib normalises it), which is not a change.
     after_plain = adapter.validate_bytes(after, ft.path)
+    if current is not None:
+        before_plain = adapter.validate_bytes(current, ft.path)
     a, b = copy.deepcopy(before_plain), copy.deepcopy(after_plain)
     if ft.adapter == "text-block":
         from .adapters import TextBlockAdapter
