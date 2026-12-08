@@ -93,3 +93,29 @@ def test_hook_process_contract(ready):
     p = subprocess.run([sys.executable, "-c", code], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}}),
                        capture_output=True, text=True, env=env, timeout=30)
     assert p.returncode == 0 and json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("/home/u/.local/bin/arei-safety-hook", True),
+    ("/home/u/.local/bin/arei-safety-hook  ", True),
+    ('"/home/u/my tools/arei-safety-hook"', True),
+    ("C:\\Users\\u\\.local\\bin\\arei-safety-hook.exe", True),
+    ("arei-safety-hook", True),
+    ("/home/u/bin/not-arei-safety-hook", False),
+    ("/home/u/bin/arei-safety-hook-old", False),
+    ("/home/u/bin/other-hook", False),
+    ("", False),
+])
+def test_hook_entries_are_recognised_on_every_platform(command, expected):
+    from arei.paths import runs_executable
+
+    assert runs_executable(command, "arei-safety-hook") is expected
+
+
+def test_windows_hook_match_ignores_case(monkeypatch):
+    from arei import paths
+
+    monkeypatch.setattr(paths, "IS_WINDOWS", True)
+    assert paths.runs_executable("C:\\Users\\U\\.local\\bin\\AREI-SAFETY-HOOK.EXE", "arei-safety-hook")
+    monkeypatch.setattr(paths, "IS_WINDOWS", False)
+    assert not paths.runs_executable("/bin/AREI-SAFETY-HOOK", "arei-safety-hook")

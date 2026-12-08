@@ -15,6 +15,8 @@ Each row states how it was established. *CI* means the full test suite runs on e
 | Restricted launcher (`os-user`) | supported | supported | **unsupported, fails closed** | as Linux, `/mnt` not covered |
 | `arei-memory` (SQLite FTS5) | CI + live | CI | CI | as Linux |
 
+The hook command is written as a plain executable path, unchanged from v2 so existing hook trust (for example in Codex) is kept. If the path to your home directory contains spaces, client shells may not run it; `arei hooks test` checks the executable, not each client's shell.
+
 WSL and native Windows are different environments: inside WSL, AREI manages the Linux-side client configuration under the distribution's home directory, not the Windows one. Run AREI on the side where the clients run.
 
 Python 3.11 or newer is required; the install scripts default to 3.12.

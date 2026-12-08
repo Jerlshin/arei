@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .config import Config
 from .desired import AGY_HOOK_KEY, HOOK_SUFFIX, safety_hook_command
-from .paths import IS_WINDOWS, contract_str, real_home
+from .paths import IS_WINDOWS, contract_str, real_home, runs_executable
 
 
 @dataclass
@@ -48,7 +48,7 @@ def status(cfg: Config) -> list[HookState]:
             out.append(HookState(client, path, "unreadable"))
             continue
         kind = "antigravity" if client == "antigravity" else "other"
-        cmds = [c for c in _hook_cmds(doc if isinstance(doc, dict) else {}, kind) if c.rstrip().endswith(HOOK_SUFFIX)]
+        cmds = [c for c in _hook_cmds(doc if isinstance(doc, dict) else {}, kind) if runs_executable(c, HOOK_SUFFIX)]
         if not cmds:
             out.append(HookState(client, path, "missing"))
             continue

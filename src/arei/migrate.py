@@ -32,7 +32,7 @@ from .desired import AGY_HOOK_KEY, AGY_WS_FILE, CODEX_WS_FILE, HOOK_SUFFIX
 from .engine import EntryChange, FilePlan, Plan, execute
 from .errors import ValidationError
 from .fsutil import FileLock, read_bytes_or_none
-from .paths import canonical, contract_str, expand_path, is_within, real_home
+from .paths import canonical, contract_str, expand_path, is_within, real_home, runs_executable
 from .state import Ledger, StateDir, entry_digest
 
 PROFILE_RENAMES = {"industry-isolated": "industry-guard"}
@@ -417,7 +417,7 @@ def _seed_hook(led: Ledger, path: Path, client: str, label: str) -> None:
     if not isinstance(groups, list):
         return
     for g in groups:
-        if isinstance(g, dict) and any(isinstance(h, dict) and str(h.get("command", "")).rstrip().endswith(HOOK_SUFFIX) for h in g.get("hooks") or []):
+        if isinstance(g, dict) and any(isinstance(h, dict) and runs_executable(str(h.get("command", "")), HOOK_SUFFIX) for h in g.get("hooks") or []):
             led.files[str(path)] = {"adapter": "json", "client": client, "scope": "home", "label": label, "project": None,
                                     "created": False,
                                     "entries": {loc_key(("hooks", "PreToolUse", f"@hook:{HOOK_SUFFIX}")): _entry_rec(g, None, "hook arei-safety", "ensure-present")}}

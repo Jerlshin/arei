@@ -7,8 +7,8 @@ edited with ``tomlkit`` so comments, formatting and unrelated tables survive
 byte-for-byte.
 
 Locator segments are dictionary keys, except a segment of the form
-``@hook:<suffix>`` which selects the element of a hook-group list whose
-``hooks[].command`` ends with ``<suffix>``.
+``@hook:<name>`` which selects the element of a hook-group list whose
+``hooks[].command`` runs the executable ``<name>`` (see :func:`arei.paths.runs_executable`).
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
 from .errors import ValidationError
-from .paths import contract_str
+from .paths import contract_str, runs_executable
 
 Locator = tuple[str, ...]
 
@@ -69,7 +69,7 @@ def _hook_index(lst: list, suffix: str) -> int | None:
         if not isinstance(group, dict):
             continue
         for h in group.get("hooks") or []:
-            if isinstance(h, dict) and str(h.get("command", "")).rstrip().endswith(suffix):
+            if isinstance(h, dict) and runs_executable(str(h.get("command", "")), suffix):
                 return i
     return None
 

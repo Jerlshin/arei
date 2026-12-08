@@ -41,7 +41,7 @@ from .fsutil import (
     sha256_bytes,
     unique_id,
 )
-from .paths import canonical, contract_str, is_within
+from .paths import canonical, contract_str, is_within, runs_executable
 from .secrets import Vault, redact
 from .snapshots import Crypto, Snapshot, SnapshotWriter, annotate, list_snapshots, load, prune, read_payload
 from .state import Ledger, StateDir, entry_digest, now_iso
@@ -165,7 +165,7 @@ def _strip(doc: Any, loc: Locator) -> None:
             if isinstance(node, list):
                 suffix = last[6:]
                 node[:] = [g for g in node if not (isinstance(g, dict) and any(
-                    isinstance(h, dict) and str(h.get("command", "")).rstrip().endswith(suffix) for h in g.get("hooks") or []))]
+                    isinstance(h, dict) and runs_executable(str(h.get("command", "")), suffix) for h in g.get("hooks") or []))]
         elif isinstance(node, dict):
             node.pop(last, None)
     for parent, seg in reversed(chain):

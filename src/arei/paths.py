@@ -112,3 +112,22 @@ def find_executable(name: str) -> str | None:
         str(p) for p in (real_home() / ".local" / "bin", real_home() / ".cargo" / "bin") if p.is_dir()
     )
     return shutil.which(name, path=extra) if extra else None
+
+
+_WINDOWS_LAUNCHER_SUFFIXES = (".exe", ".cmd", ".bat")
+
+
+def runs_executable(command: str, name: str) -> bool:
+    """True if a hook ``command`` runs the executable ``name``.
+
+    Compares the last path component, ignoring surrounding quotes and a
+    Windows launcher suffix (uv installs ``name.exe`` there), so the same
+    hook entry is recognised on every platform. Case-insensitive on Windows.
+    """
+    c = command.strip()
+    if len(c) >= 2 and c[0] == c[-1] and c[0] in "\"'":
+        c = c[1:-1]
+    base = re.split(r"[\\/]", c)[-1]
+    if base.lower().endswith(_WINDOWS_LAUNCHER_SUFFIXES):
+        base = base.rsplit(".", 1)[0]
+    return base.lower() == name.lower() if IS_WINDOWS else base == name
