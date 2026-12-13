@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 import pytest
-from conftest import ROOT, posix_only, write
+from conftest import IS_WINDOWS, ROOT, posix_only, requires_git, write
 
 from arei.config import load_config
 from arei.errors import UnsupportedError
@@ -66,7 +66,7 @@ def test_continuity_files_are_listed_and_searched(zoned):  # T19
     assert "continuity" in r.out
 
 
-@posix_only
+@requires_git
 def test_handoff_goes_to_project_root_with_private_mode(zoned):  # T20
     from conftest import git
 
@@ -78,8 +78,27 @@ def test_handoff_goes_to_project_root_with_private_mode(zoned):  # T20
     assert r.code == 0, r.err
     f = demo / ".arei/HANDOFF.md"
     assert f.is_file() and not (sub / ".arei").exists()
-    assert f.stat().st_mode & 0o777 == 0o600
-    assert "trust_zone: research" in f.read_text() and "verified state" in f.read_text()
+    if not IS_WINDOWS:
+        assert f.stat().st_mode & 0o777 == 0o600
+    assert "trust_zone: research" in f.read_text(encoding="utf-8") and "verified state" in f.read_text(encoding="utf-8")
+
+
+def test_memory_read_and_search_emit_utf8_without_pythonutf8(zoned):
+    """Piped stdout on Windows without PYTHONUTF8 must not crash on Unicode memory notes."""
+    demo = zoned.home / "Research/Demo"
+    slug = lambda p: str(p).replace("/", "-").replace(".", "-").replace("_", "-").replace(":", "-").replace("\\", "-")  # noqa: E731
+    write(zoned.home / ".claude/projects" / slug(demo) / "memory/unicode.md", "pipeline \u2192 check \u2713 \u201cquoted\u201d\n")
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+    env["PYTHONPATH"] = str(ROOT / "src")
+    p = subprocess.run([sys.executable, "-c", "import sys; from arei.memory import main; sys.exit(main(sys.argv[1:]))",
+                        "read", "Demo", "unicode.md"], cwd=demo, env=env, capture_output=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    assert "\u2192 check \u2713" in p.stdout.decode("utf-8")
+
+
+def test_missing_command_in_arei_run_exits_6_without_traceback(ready):
+    p = ready.subprocess_cli("run", "--", "arei-nonexistent-command-xyz")
+    assert p.returncode == 6 and "command not found" in p.stderr and "Traceback" not in p.stderr
 
 
 # --------------------------------------------------------------------------- restricted

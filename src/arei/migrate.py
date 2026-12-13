@@ -187,7 +187,10 @@ def convert(root: Path, *, guarded_zones: set[str] | None = None) -> MigrationRe
     rules = []
     for r in safety.get("catastrophic_denies") or []:
         r = dict(r)
-        r["regex"] = r["regex"].replace(re.escape(str(home)), "${HOME}").replace(str(home), "${HOME}")
+        rx = r["regex"]
+        for needle in (re.escape(str(home)), re.escape(home.as_posix()), str(home), home.as_posix()):
+            rx = rx.replace(needle, "${HOME}")
+        r["regex"] = rx
         rules.append(r)
     s3["catastrophic_denies"] = rules
     res.files["policies/safety.yaml"] = _yaml(s3)
@@ -210,7 +213,7 @@ def convert(root: Path, *, guarded_zones: set[str] | None = None) -> MigrationRe
     overlay_paths: set[str] = set()
     for c in claude_cfgs:
         try:
-            d = json.loads(c.read_text(encoding="utf-8"))
+            d = json.loads(c.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
         for ppath, pe in (d.get("projects") or {}).items():
@@ -255,7 +258,7 @@ def convert(root: Path, *, guarded_zones: set[str] | None = None) -> MigrationRe
     for cp, q in sorted(known_paths.items()):
         if cp == canonical(home) or not _had_workspace_credentials(cp, servers3):
             continue
-        zone = q.get("trust_zone") or next((zn for zp, zn in zone_paths if cp == zp or zp in cp.parents), None)
+        zone = q.get("trust_zone") or next((zn for zp, zn in zone_paths if is_within(cp, zp)), None)
         if zone in guarded:
             res.notes.append(f"project '{q['id']}': v2 wrote credentials into its workspace files; guarded zone, so v3 writes "
                              "references only (credential-bearing servers may be skipped in Codex/Antigravity there)")
@@ -281,7 +284,7 @@ def convert(root: Path, *, guarded_zones: set[str] | None = None) -> MigrationRe
         want = resources.files("arei.templates").joinpath("gitignore").read_text(encoding="utf-8")
         missing = [ln for ln in want.splitlines() if ln and not ln.startswith("#") and ln not in have.splitlines()]
         if missing:
-            res.files[".gitignore"] = (have.rstrip("\n") + "\n# added by arei migrate (v3)\n" + "\n".join(missing) + "\n").encode("utf-8")
+            res.files[".gitignore"] = (have.rstrip("\r\n") + "\n# added by arei migrate (v3)\n" + "\n".join(missing) + "\n").encode("utf-8")
             res.notes.append(f".gitignore: added {missing}")
 
     legacy_index = root / "memory" / "index.sqlite"
@@ -319,13 +322,13 @@ def _had_workspace_credentials(root: Path, servers: dict[str, dict]) -> bool:
         return any(k in keys.get(name, ()) and isinstance(v, str) and v and "${" not in v for k, v in vals.items())
 
     try:
-        d = json.loads(root.joinpath(*AGY_WS_FILE).read_text(encoding="utf-8"))
+        d = json.loads(root.joinpath(*AGY_WS_FILE).read_text(encoding="utf-8-sig"))
         if any(has_value(e or {}, n, ("headers", "env")) for n, e in (d.get("mcpServers") or {}).items()):
             return True
     except (OSError, ValueError, AttributeError):
         pass
     try:
-        d = tomllib.loads(root.joinpath(*CODEX_WS_FILE).read_text(encoding="utf-8"))
+        d = tomllib.loads(root.joinpath(*CODEX_WS_FILE).read_text(encoding="utf-8-sig"))
         if any(has_value(e or {}, n, ("http_headers", "env")) for n, e in (d.get("mcp_servers") or {}).items()):
             return True
     except (OSError, ValueError, AttributeError):
@@ -352,7 +355,7 @@ def _seed_ledger(manifest: dict, reg_names: set[str], known_paths: dict[Path, di
     for c in (t.get("claude_code") or {}).get("profiles") or []:
         cfg = expand_path(c["config"])
         try:
-            d = json.loads(cfg.read_text(encoding="utf-8"))
+            d = json.loads(cfg.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             d = None
         if isinstance(d, dict):
@@ -506,9 +509,6 @@ def _validate_result(root: Path, res: MigrationResult) -> None:
         for rel, data in res.files.items():
             if rel.startswith("profiles/"):
                 (t / rel).write_bytes(data)
-        sec = root / "secrets"
-        if sec.exists():
-            (t / "secrets").symlink_to(sec, target_is_directory=True)
         load_config(t)
 
 
@@ -521,9 +521,13 @@ def load_config_from(root: Path, res: MigrationResult):
         for rel, data in res.files.items():
             (t / rel).parent.mkdir(parents=True, exist_ok=True)
             (t / rel).write_bytes(data)
-        sec = root / "secrets"
-        if sec.exists():
-            (t / "secrets").symlink_to(sec, target_is_directory=True)
         cfg = load_config(t)
     cfg.root = root
+    sec = cfg.manifest.get("secrets") or {}
+    if sec.get("vault_file"):
+        cfg.secrets.vault_file = root / sec["vault_file"]
+    if sec.get("sops_config"):
+        cfg.secrets.sops_config = root / sec["sops_config"]
+    mem = cfg.manifest.get("memory") or {}
+    cfg.memory_global_dir = root / (mem.get("global_dir") or "memory/global")
     return cfg

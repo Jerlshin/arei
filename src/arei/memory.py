@@ -40,7 +40,7 @@ from .config import UNCLASSIFIED, Config, load_config
 from .errors import AccessDenied, AreiError, ValidationError
 from .fsutil import FileLock, secure_mkdir
 from .gitutil import repo_info
-from .paths import canonical, contract_str, is_within, real_home
+from .paths import IS_WINDOWS, canonical, configure_stdio, contract_str, find_executable, is_within, real_home
 
 SENSITIVE_NAME_RE = re.compile(r"(api[-_]?key|secret|token|credential|password|private[-_]?key)", re.IGNORECASE)
 CONTINUITY_FILES = (".arei/HANDOFF.md", ".claude/RESUME.md")
@@ -95,14 +95,17 @@ class Memory:
 
     # ------------------------------------------------------------- hubs
     def classify(self, hub_name: str) -> tuple[str, str | None]:
+        key = hub_name.lower() if IS_WINDOWS else hub_name
         for p in self.cfg.projects:
-            if slug(p.path) == hub_name:
+            ps = slug(p.path)
+            if (ps.lower() if IS_WINDOWS else ps) == key:
                 return self.cfg.zone_for(p.path), p.id
         best, best_len = UNCLASSIFIED, -1
         for zone in self.cfg.zones.values():
             for prefix in zone.paths:
                 s = slug(prefix)
-                if (hub_name == s or hub_name.startswith(s + "-")) and len(s) > best_len:
+                sk = s.lower() if IS_WINDOWS else s
+                if (key == sk or key.startswith(sk + "-")) and len(s) > best_len:
                     best, best_len = zone.name, len(s)
         return best, None
 
@@ -262,8 +265,13 @@ class Memory:
 
 
 def _git(args: list[str], cwd: Path) -> str:
+    git = find_executable("git")
+    if not git:
+        return ""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     try:
-        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=5, check=False)
+        r = subprocess.run([git, *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=5, env=env, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return r.stdout.strip() if r.returncode == 0 else ""
@@ -274,7 +282,7 @@ def write_handoff(mem: Memory, summary: str, agent: str, next_steps: str) -> Pat
     proj = mem.cfg.project_for(root)
     out_dir = root / ".arei"
     if not out_dir.exists():
-        out_dir.mkdir(mode=0o700, parents=True)
+        secure_mkdir(out_dir)
     path = out_dir / "HANDOFF.md"
     branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], root) or "n/a"
     commit = _git(["rev-parse", "HEAD"], root) or "n/a"
@@ -339,6 +347,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_stdio()
     args = _parser().parse_args(argv)
     try:
         cfg = load_config()
@@ -362,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[{h.zone}] {h.name} ({contract_str(str(h.dir))})")
                 for f in h.files():
                     flag = " [sensitive name: guarded]" if SENSITIVE_NAME_RE.search(f.name) else ""
-                    print(f"  - {f.relative_to(h.dir) if h.kind == 'repo' else f.name}{flag}")
+                    print(f"  - {f.relative_to(h.dir).as_posix() if h.kind == 'repo' else f.name}{flag}")
         elif args.cmd == "search":
             t0 = time.perf_counter()
             rows = mem.search(args.query, project=args.project, limit=args.limit)
@@ -389,9 +398,12 @@ def main(argv: list[str] | None = None) -> int:
 
 def _hubs_for_cwd(mem: Memory) -> list[Hub]:
     root = mem.project_root()
-    want = {slug(root)}
+    want = {slug(root).lower() if IS_WINDOWS else slug(root)}
     proj = mem.cfg.project_for(root)
-    out = [h for h in mem.hubs() if h.name in want or (proj and h.project == proj.id) or (h.kind == "repo")]
+    out = [
+        h for h in mem.hubs()
+        if (h.name.lower() if IS_WINDOWS else h.name) in want or (proj and h.project == proj.id) or (h.kind == "repo")
+    ]
     if not out:
         base = root.name.lower().replace("_", "-")
         out = [h for h in mem.hubs() if base and h.kind == "claude" and h.name.lower().endswith(base)]

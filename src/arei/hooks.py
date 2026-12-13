@@ -10,7 +10,16 @@ from pathlib import Path
 
 from .config import Config
 from .desired import AGY_HOOK_KEY, HOOK_SUFFIX, safety_hook_command
-from .paths import IS_WINDOWS, contract_str, real_home, runs_executable
+from .paths import (
+    IS_WINDOWS,
+    command_executable,
+    contract_str,
+    git_bash,
+    is_unquoted_windows_backslash_path,
+    mangled_by_posix_shell,
+    real_home,
+    runs_executable,
+)
 
 
 @dataclass
@@ -43,7 +52,7 @@ def status(cfg: Config) -> list[HookState]:
             out.append(HookState(client, path, "file-missing"))
             continue
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             out.append(HookState(client, path, "unreadable"))
             continue
@@ -54,8 +63,13 @@ def status(cfg: Config) -> list[HookState]:
             continue
         cmd = cmds[0]
         note = ""
-        exe = Path(cmd.split()[0]) if cmd else None
-        if exe and exe.is_absolute() and not exe.exists():
+        exe = Path(command_executable(cmd)) if cmd else None
+        if (client.startswith("claude:") or client == "antigravity") and mangled_by_posix_shell(cmd):
+            if is_unquoted_windows_backslash_path(cmd):
+                note = "Claude Code runs hooks with Git Bash, which strips the backslashes from this path so the hook never runs; `arei apply` repairs it"
+            else:
+                note = "hook command contains unquoted shell characters so the client shell cannot run it; `arei apply` repairs it"
+        elif exe and exe.is_absolute() and not exe.exists():
             note = "hook command does not exist"
         out.append(HookState(client, path, "installed", cmd, note))
     if cfg.targets.codex:
@@ -72,12 +86,15 @@ def _codex_trusted(config: Path, hooks: Path | None) -> bool | None:
     try:
         import tomllib
 
-        doc = tomllib.loads(config.read_text(encoding="utf-8"))
+        doc = tomllib.loads(config.read_text(encoding="utf-8-sig"))
     except Exception:  # noqa: BLE001
         return None
     state = (doc.get("hooks") or {}).get("state") or {}
-    prefix = f"{hooks}:pre_tool_use:"
-    return any(k.startswith(prefix) and isinstance(v, dict) and v.get("trusted_hash") for k, v in state.items())
+    prefixes = {f"{hooks}:pre_tool_use:", f"{hooks.as_posix()}:pre_tool_use:"}
+    if IS_WINDOWS:
+        prefixes_low = {p.lower() for p in prefixes}
+        return any(k.lower().startswith(tuple(prefixes_low)) and isinstance(v, dict) and v.get("trusted_hash") for k, v in state.items())
+    return any(k.startswith(tuple(prefixes)) and isinstance(v, dict) and v.get("trusted_hash") for k, v in state.items())
 
 
 SAMPLES = [
@@ -89,16 +106,34 @@ SAMPLES = [
 ]
 
 
+def shell_argv(command: str) -> list[str]:
+    """argv that runs a hook ``command`` the way Claude Code does: through a POSIX
+    shell, which on Windows is Git Bash. Without Git Bash, the executable is run directly."""
+    if not IS_WINDOWS:
+        return ["/bin/sh", "-c", command]
+    bash = git_bash()
+    if not bash:
+        return [command_executable(command)]
+    # Python's list2cmdline only wraps an argument in outer Win32 quotes when it
+    # contains whitespace; without outer quotes MSYS2's argv parser mangles quotes
+    # inside argv[2] (e.g. `"C:/.../hook.exe"`). A leading space triggers outer
+    # quoting without altering POSIX shell parsing of `command`.
+    if ('"' in command or "'" in command) and not any(ch.isspace() for ch in command):
+        command = " " + command
+    return [bash, "-c", command]
+
+
 def test(command: str | None = None) -> list[tuple[str, bool, str]]:
-    """Run the installed hook executable on sample payloads. Returns (name, passed, detail)."""
+    """Run the hook command through the client shell on sample payloads. Returns (name, passed, detail)."""
     cmd = command or safety_hook_command()
-    home = str(real_home())
+    argv = shell_argv(cmd)
+    home_json = json.dumps(str(real_home()))[1:-1]
     results = []
     for name, payload, expect_deny in SAMPLES:
-        raw = json.dumps(payload).replace("{home}", home.replace("\\", "\\\\"))
+        raw = json.dumps(payload).replace("{home}", home_json)
         try:
-            proc = subprocess.run([cmd], input=raw, capture_output=True, text=True, timeout=15, check=False,
-                                  env=dict(os.environ), shell=False)
+            proc = subprocess.run(argv, input=raw, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  timeout=15, check=False, env=dict(os.environ), shell=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             results.append((name, False, f"could not run {contract_str(cmd)}: {type(exc).__name__}"))
             continue
@@ -110,7 +145,15 @@ def test(command: str | None = None) -> list[tuple[str, bool, str]]:
                 results.append((name, False, "unparseable output"))
                 continue
         else:
-            denied = bool(out) and "deny" in out
+            if not out:
+                denied = False
+            else:
+                try:
+                    parsed = json.loads(out)
+                    denied = (parsed.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"
+                except (ValueError, AttributeError):
+                    results.append((name, False, "unparseable output"))
+                    continue
         ok = proc.returncode == 0 and denied == expect_deny
         detail = f"{'deny' if denied else 'allow'} (expected {'deny' if expect_deny else 'allow'})"
         if proc.stderr.strip() and not ok:
@@ -119,4 +162,4 @@ def test(command: str | None = None) -> list[tuple[str, bool, str]]:
     return results
 
 
-__all__ = ["HookState", "status", "test", "IS_WINDOWS"]
+__all__ = ["HookState", "status", "shell_argv", "test", "IS_WINDOWS"]

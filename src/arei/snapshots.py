@@ -27,7 +27,7 @@ from pathlib import Path
 from . import STATE_SCHEMA_VERSION, __version__
 from .errors import DependencyError, ValidationError
 from .fsutil import atomic_write, read_bytes_or_none, secure_mkdir, sha256_bytes, unique_id
-from .paths import find_executable
+from .paths import IS_WINDOWS, find_executable
 from .state import now_iso
 
 
@@ -79,7 +79,8 @@ class Crypto:
             raise DependencyError("'age-keygen' not found; needed for encrypted snapshots", hint="install age, or set snapshots.encryption: none")
         if not self.identity or not self.identity.exists():
             raise DependencyError("age identity file not found; needed for encrypted snapshots")
-        proc = subprocess.run([keygen, "-y", str(self.identity)], capture_output=True, text=True, check=False)
+        proc = subprocess.run([keygen, "-y", str(self.identity)], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", check=False)
         lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
         if proc.returncode != 0 or not lines:
             raise DependencyError("could not derive the age recipient from the identity file")
@@ -126,7 +127,8 @@ class SnapshotWriter:
                 continue
         else:  # pragma: no cover
             raise DependencyError("could not allocate a unique snapshot directory")
-        os.chmod(self.dir, 0o700)
+        if not IS_WINDOWS:
+            os.chmod(self.dir, 0o700)
         self.snap = Snapshot(self.id, self.dir, operation, now_iso(), crypto.encryption, ledger=ledger, txid=txid)
         self._seq = 0
 
@@ -195,7 +197,7 @@ def list_snapshots(snapshots_dir: Path) -> list[tuple[str, bool]]:
 
 
 def load(snapshots_dir: Path, snap_id: str, crypto_for: dict[str, Crypto]) -> Snapshot:
-    if "/" in snap_id or "\\" in snap_id or snap_id in (".", ".."):
+    if not snap_id or "/" in snap_id or "\\" in snap_id or ":" in snap_id or snap_id in (".", "..") or Path(snap_id).name != snap_id:
         raise ValidationError("invalid snapshot id")
     d = snapshots_dir / snap_id
     if not d.is_dir():
@@ -228,7 +230,7 @@ def read_payload(snap: Snapshot, sf: SnapFile, crypto: Crypto) -> bytes | None:
     """Decrypt and verify one payload. Raises ValidationError on mismatch."""
     if not sf.existed:
         return None
-    if not sf.payload or "/" in sf.payload or "\\" in sf.payload:
+    if not sf.payload or "/" in sf.payload or "\\" in sf.payload or ":" in sf.payload or Path(sf.payload).name != sf.payload:
         raise ValidationError(f"snapshot {snap.id}: invalid payload reference")
     try:
         raw = (snap.dir / sf.payload).read_bytes()

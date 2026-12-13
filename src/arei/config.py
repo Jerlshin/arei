@@ -19,7 +19,7 @@ import yaml
 
 from . import CONFIG_SCHEMA_VERSION
 from .errors import ValidationError
-from .paths import canonical, config_dir, expand_path, expand_str, is_within, real_home
+from .paths import IS_WINDOWS, canonical, config_dir, expand_path, expand_str, is_within, real_home
 
 VAR_RE = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}")
 UNCLASSIFIED = "unclassified"
@@ -51,7 +51,7 @@ _UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
 def load_yaml(path: Path, *, label: str | None = None) -> Any:
     label = label or path.name
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         raise ValidationError(f"{label}: file not found") from None
     except UnicodeDecodeError:
@@ -521,6 +521,13 @@ def portable(value: str) -> str:
         return "${HOME}"
     if value.startswith(home + "/"):
         return "${HOME}" + value[len(home):]
+    if IS_WINDOWS:
+        home_norm = home.replace("\\", "/").rstrip("/")
+        val_norm = value.replace("\\", "/")
+        if val_norm.lower() == home_norm.lower():
+            return "${HOME}"
+        if val_norm.lower().startswith(home_norm.lower() + "/"):
+            return "${HOME}" + val_norm[len(home_norm):]
     return value
 
 

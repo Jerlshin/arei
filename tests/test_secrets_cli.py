@@ -108,7 +108,7 @@ def test_profile_apply_compat_registers_and_applies(ready):
     p.mkdir()
     r = ready.cli("profile", "apply", "web-qa", "--path", str(p))
     assert r.code == 0, r.err
-    assert "playwright" in ready.json(".claude.json")["projects"][str(p)]["mcpServers"]
+    assert "playwright" in ready.json(".claude.json")["projects"][p.as_posix()]["mcpServers"]
     assert "y" in ready.cli("project", "list").out
     assert not (p / ".arei").exists()
 
@@ -128,7 +128,10 @@ def test_hooks_test_exercises_the_real_hook(ready, tmp_path):
         shim.write_text(f"#!/bin/sh\nexec '{sys.executable}' -c 'from arei.safety_hook import main; main()'\n")
         shim.chmod(0o755)
     os.environ["PYTHONPATH"] = str(ROOT / "src")
-    r = ready.cli("hooks", "test", "--command", str(shim))
+    from arei.paths import hook_command
+
+    # Passed as AREI writes it into settings.json: the test runs it through the client shell.
+    r = ready.cli("hooks", "test", "--command", hook_command(shim))
     assert r.code == 0, r.out
     assert r.out.count("[PASS]") == 5
 
@@ -193,3 +196,39 @@ def test_doctor_detects_workspace_secret(vaulted):
     checks = [c for c in json.loads(r.out)["checks"] if c["id"] == "workspace-secrets"]
     assert checks and checks[0]["level"] == "fail"
     assert SYNTHETIC["TAVILY_API_KEY"] not in r.out
+
+
+def test_rules_link_and_uninstall_work_on_every_platform(ready):
+    write(ready.home / ".codex/AGENTS.md", "my own rules\n")
+    r = ready.cli("rules", "link")
+    assert r.code == 0, r.err
+    assert (ready.home / ".claude/CLAUDE.md").exists()
+    assert (ready.home / ".codex/AGENTS.md").read_text(encoding="utf-8") == "my own rules\n"
+    assert "conflict" in ready.cli("rules", "status").out
+    assert ready.cli("uninstall").code == 0
+    assert not (ready.home / ".claude/CLAUDE.md").exists()
+    assert (ready.home / ".codex/AGENTS.md").read_text(encoding="utf-8") == "my own rules\n"
+
+
+def test_portable_and_contract_str_handle_windows_paths(monkeypatch):
+    from pathlib import PureWindowsPath
+
+    from arei import config, paths
+
+    monkeypatch.setattr(paths, "IS_WINDOWS", True)
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
+    monkeypatch.setattr(paths, "real_home", lambda: PureWindowsPath(r"C:\Users\you"))
+    monkeypatch.setattr(config, "real_home", lambda: PureWindowsPath(r"C:\Users\you"))
+    assert config.portable(r"C:\Users\you\Documents\proj") == "${HOME}/Documents/proj"
+    assert config.portable("c:/Users/you/Documents/proj") == "${HOME}/Documents/proj"
+    assert config.portable(r"c:\users\you") == "${HOME}"
+    assert paths.contract_str("C:/Users/you/.local/bin/arei-safety-hook.exe") == "~/.local/bin/arei-safety-hook.exe"
+    assert paths.contract_str(r"c:\Users\you\.local\bin\arei-safety-hook.exe") == r"~\.local\bin\arei-safety-hook.exe"
+
+
+def test_doctor_pinning_detects_windows_cmd_launchers(ready):
+    ready.edit_yaml("registry/mcps.yaml", lambda d: d["servers"]["context7"].update(
+        command=r"C:\Program Files\nodejs\npx.cmd", args=["-y", "@upstash/context7-mcp@latest"]))
+    r = ready.cli("doctor", "--json")
+    checks = {c["id"]: c for c in json.loads(r.out)["checks"]}
+    assert checks["pinning"]["level"] == "warn" and "context7" in checks["pinning"]["message"]

@@ -15,7 +15,7 @@ from . import __version__
 from .config import Config
 from .errors import AreiError
 from .fsutil import read_bytes_or_none
-from .paths import IS_WINDOWS, contract_str, find_executable, is_within, platform_id, real_home
+from .paths import IS_WINDOWS, canonical, contract_str, find_executable, is_within, platform_id, real_home
 from .state import StateDir
 
 UNPINNED_RE = re.compile(r"^(@?[A-Za-z0-9._/-]+)@latest$")
@@ -121,13 +121,14 @@ def run_checks(cfg: Config, *, secrets: dict[str, str] | None, vault_error: str 
                 data = read_bytes_or_none(Path(path_str))
                 if data and contains_secret(data.decode("utf-8", "replace"), secrets):
                     note_leak(Path(path_str), rec.get("project"))
-        globals_ = {str(x) for x in cfg.targets.global_files()}
+        globals_ = {canonical(x) for x in cfg.targets.global_files()}
+        home_c = canonical(real_home())
         for p in cfg.projects:
-            if p.path == real_home():
+            if p.path == home_c:
                 continue  # the home directory's .codex/config.toml is the user-level file
             for rel in ((".agents", "mcp_config.json"), (".codex", "config.toml")):
                 f = p.path.joinpath(*rel)
-                if str(f) in globals_:
+                if canonical(f) in globals_:
                     continue
                 data = read_bytes_or_none(f)
                 if data and contains_secret(data.decode("utf-8", "replace"), secrets):
@@ -172,7 +173,11 @@ def run_checks(cfg: Config, *, secrets: dict[str, str] | None, vault_error: str 
     for name, spec in cfg.servers.items():
         if spec.get("transport") != "stdio":
             continue
-        cmd = os.path.basename(str(spec.get("command", "")))
+        cmd = re.split(r"[\\/]", str(spec.get("command", "")))[-1].lower()
+        for suf in (".exe", ".cmd", ".bat"):
+            if cmd.endswith(suf):
+                cmd = cmd[:-len(suf)]
+                break
         args = [a for a in spec.get("args") or [] if not a.startswith("-")]
         if cmd in ("npx", "bunx", "pnpx") and args and (UNPINNED_RE.match(args[0]) or "@" not in args[0].lstrip("@")):
             unpinned.append(name)
@@ -187,7 +192,7 @@ def run_checks(cfg: Config, *, secrets: dict[str, str] | None, vault_error: str 
     for h in cfg.targets.antigravity_shared_homes:
         link = h / ".gemini" / "config"
         if cfg.targets.antigravity:
-            ok = link.is_symlink() and Path(os.path.realpath(link)) == Path(os.path.realpath(cfg.targets.antigravity.config.parent))
+            ok = link.is_symlink() and canonical(link) == canonical(cfg.targets.antigravity.config.parent)
             add("shared-home", "ok" if ok else "warn", f"{contract_str(str(link))} {'shares' if ok else 'does not share'} the Antigravity config")
         if lb.is_dir() and not IS_WINDOWS:
             leaks = [p.name for p in lb.iterdir() if p.is_symlink() and is_within(Path(os.path.realpath(p)), h)]
@@ -215,8 +220,12 @@ def _local_only(path: Path) -> bool:
     """Owner-only, not tracked and ignored by Git (when inside a repository)."""
     from .gitutil import is_ignored, is_tracked, repo_info
 
-    if not IS_WINDOWS and stat.S_IMODE(path.stat().st_mode) & 0o077:
-        return False
+    if not IS_WINDOWS:
+        try:
+            if stat.S_IMODE(path.stat().st_mode) & 0o077:
+                return False
+        except OSError:
+            return False
     root = path.parent.parent
     if repo_info(root) is None:
         return True

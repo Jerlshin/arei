@@ -7,11 +7,14 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import PurePosixPath, PureWindowsPath
 
 import pytest
-from conftest import ROOT
+from conftest import IS_WINDOWS, ROOT
 
 from arei import safety_hook as sh
+from arei.hooks import shell_argv
+from arei.paths import command_executable, hook_command, mangled_by_posix_shell, runs_executable
 
 
 @pytest.fixture
@@ -98,8 +101,13 @@ def test_hook_process_contract(ready):
 @pytest.mark.parametrize("command, expected", [
     ("/home/you/.local/bin/arei-safety-hook", True),
     ("/home/you/.local/bin/arei-safety-hook  ", True),
+    ("/home/you/.local/bin/arei-safety-hook --flag", True),
     ('"/home/you/my tools/arei-safety-hook"', True),
+    ('"/home/you/my tools/arei-safety-hook" --flag', True),
+    ("/home/you/my\\ tools/arei-safety-hook", True),
     ("C:\\Users\\you\\.local\\bin\\arei-safety-hook.exe", True),
+    ("C:\\Users\\you\\my tools\\arei-safety-hook.exe", True),
+    ("C:/Users/you/my tools/arei-safety-hook.exe", True),
     ("arei-safety-hook", True),
     ("/home/you/bin/not-arei-safety-hook", False),
     ("/home/you/bin/arei-safety-hook-old", False),
@@ -119,3 +127,118 @@ def test_windows_hook_match_ignores_case(monkeypatch):
     assert paths.runs_executable("C:\\Users\\you\\.local\\bin\\AREI-SAFETY-HOOK.EXE", "arei-safety-hook")
     monkeypatch.setattr(paths, "IS_WINDOWS", False)
     assert not paths.runs_executable("/bin/AREI-SAFETY-HOOK", "arei-safety-hook")
+
+
+# Claude Code runs hook commands through a POSIX shell (Git Bash on Windows). AREI 3.0.0 wrote
+# C:\Users\you\...\arei-safety-hook.exe, which bash ran as C:Usersyou...arei-safety-hook.exe: exit 127.
+
+
+@pytest.mark.parametrize("path, expected", [
+    (PureWindowsPath(r"C:\Users\you\.local\bin\arei-safety-hook.exe"), "C:/Users/you/.local/bin/arei-safety-hook.exe"),
+    (PureWindowsPath(r"C:\Users\you\my tools\arei-safety-hook.exe"), '"C:/Users/you/my tools/arei-safety-hook.exe"'),
+    (PureWindowsPath(r"C:\Users\you\o'brien\arei-safety-hook.exe"), '"C:/Users/you/o\'brien/arei-safety-hook.exe"'),
+    (PureWindowsPath(r"C:\Users\you\a(b)\arei-safety-hook.exe"), '"C:/Users/you/a(b)/arei-safety-hook.exe"'),
+    (PureWindowsPath(r"C:\Users\you\a$b\arei-safety-hook.exe"), r'"C:/Users/you/a\$b/arei-safety-hook.exe"'),
+    (PurePosixPath("/home/you/.local/bin/arei-safety-hook"), "/home/you/.local/bin/arei-safety-hook"),
+    (PurePosixPath("/home/you/my tools/arei-safety-hook"), '"/home/you/my tools/arei-safety-hook"'),
+])
+def test_hook_command_is_shell_safe_on_every_platform(path, expected):
+    assert hook_command(path) == expected
+    assert not mangled_by_posix_shell(expected)
+    assert runs_executable(expected, "arei-safety-hook")
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("C:\\Users\\you\\.local\\bin\\arei-safety-hook.exe", True),
+    ("  c:\\x\\arei-safety-hook.exe", True),
+    ("\\\\server\\share\\arei-safety-hook.exe", True),
+    ("C:/Users/you/my tools/arei-safety-hook.exe", True),
+    ("/Users/you/my tools/arei-safety-hook", True),
+    ("C:/Users/you/o'brien/arei-safety-hook.exe", True),
+    ("C:/Users/you/a(b)/arei-safety-hook.exe", True),
+    ('"C:\\Users\\you\\arei-safety-hook.exe"', False),
+    ("C:/Users/you/.local/bin/arei-safety-hook.exe", False),
+    ("/home/you/my\\ tools/arei-safety-hook", False),
+    ("/home/you/.local/bin/arei-safety-hook --flag", False),
+    ("arei-safety-hook", False),
+    ("", False),
+])
+def test_unquoted_backslash_paths_are_detected(command, expected):
+    assert mangled_by_posix_shell(command) is expected
+
+
+@pytest.mark.parametrize("command, expected", [
+    ('"C:/Users/you/my tools/x.exe" --flag', "C:/Users/you/my tools/x.exe"),
+    ("'/home/you/my tools/x'", "/home/you/my tools/x"),
+    ("/home/you/my\\ tools/x --flag", "/home/you/my tools/x"),
+    ("C:\\Users\\you\\my tools\\x.exe", "C:\\Users\\you\\my tools\\x.exe"),
+    ("/usr/bin/x --flag", "/usr/bin/x"),
+    ("", ""),
+])
+def test_command_executable(command, expected):
+    assert command_executable(command) == expected
+
+
+def _shim(path, text="hook-ran"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if IS_WINDOWS:
+        path.write_text(f"@echo {text}\r\n", encoding="utf-8", newline="")
+    else:
+        path.write_text(f"#!/bin/sh\necho {text}\n", encoding="utf-8")
+        path.chmod(0o755)
+    return path
+
+
+def _client_shell(command):
+    argv = shell_argv(command)
+    if IS_WINDOWS and len(argv) == 1:
+        pytest.skip("Git Bash not installed")
+    return argv
+
+
+@pytest.mark.parametrize("folder", ["bin", "my tools", "o'brien", "a$b"])
+def test_written_hook_command_runs_in_the_client_shell(tmp_path, folder):
+    exe = _shim(tmp_path / folder / ("arei-safety-hook.cmd" if IS_WINDOWS else "arei-safety-hook"))
+    cmd = hook_command(exe)
+    p = subprocess.run(_client_shell(cmd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    assert p.returncode == 0 and p.stdout.strip() == "hook-ran", p.stderr
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="Windows paths")
+def test_backslash_hook_command_fails_in_git_bash(tmp_path):
+    """The 3.0.0 failure, reproduced: the shell harness must see what Claude Code sees."""
+    exe = _shim(tmp_path / "arei-safety-hook.cmd")
+    p = subprocess.run(_client_shell(str(exe)), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    assert p.returncode == 127 and mangled_by_posix_shell(str(exe))
+
+
+def test_hook_handles_utf8_payload_without_pythonutf8(policy):
+    """Non-ASCII UTF-8 commands and paths must not crash or mojibake when PYTHONUTF8 is unset."""
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+    env["PYTHONPATH"] = str(ROOT / "src")
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "echo \u201chello \u2192 world\u201d"}, "cwd": str(policy.home)},
+                         ensure_ascii=False).encode("utf-8")
+    p = subprocess.run([sys.executable, "-c", "from arei.safety_hook import main; main()"], input=payload, capture_output=True, env=env, timeout=30)
+    assert p.returncode == 0 and p.stdout == b"", p.stderr
+    deny_payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "echo \u201chi\u201d && gpu-run x"},
+                               "cwd": str(policy.home / "work/repo")}, ensure_ascii=False).encode("utf-8")
+    p2 = subprocess.run([sys.executable, "-c", "from arei.safety_hook import main; main()"], input=deny_payload, capture_output=True, env=env, timeout=30)
+    assert p2.returncode == 0 and json.loads(p2.stdout.decode("utf-8"))["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_windows_home_and_zone_variants_are_denied(policy, monkeypatch):
+    """On Windows, ${HOME} and blocked commands match backslash, forward-slash and MSYS2 /c/... forms."""
+    from arei import paths
+
+    monkeypatch.setattr(paths, "IS_WINDOWS", True)
+    rules, blocks = sh.load_policy(policy.arei)
+    home_posix = str(policy.home).replace("\\", "/")
+    assert sh.decide(f"rm -rf {home_posix}", str(policy.home), rules, blocks)
+    assert sh.decide(f"rm -rf {str(policy.home)}\\", str(policy.home), rules, blocks)
+    if len(home_posix) >= 2 and home_posix[1] == ":":
+        msys_home = f"/{home_posix[0].lower()}{home_posix[2:]}"
+        assert sh.decide(f"rm -rf {msys_home}", str(policy.home), rules, blocks)
+        work_posix = str(policy.home / "work/repo").replace("\\", "/")
+        msys_work = f"/{work_posix[0].lower()}{work_posix[2:]}"
+        assert sh.decide(r"C:\Tools\GPU-RUN.EXE train.py", msys_work, rules, blocks)
+    assert sh.decide(r"cat ~\.config\sops\age\keys.txt", str(policy.home), rules, blocks)

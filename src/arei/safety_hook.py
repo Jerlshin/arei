@@ -24,6 +24,7 @@ Output contract (unchanged since v2):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sys
@@ -43,11 +44,29 @@ def _home() -> str:
     return str(real_home())
 
 
+def _home_regex() -> str:
+    """Regex matching the real home directory in native and shell-translated forms."""
+    from .paths import IS_WINDOWS
+
+    raw = _home()
+    if not IS_WINDOWS:
+        return re.escape(raw)
+    variants = [raw]
+    posix = raw.replace("\\", "/")
+    if posix not in variants:
+        variants.append(posix)
+    if len(posix) >= 2 and posix[1] == ":":
+        msys = f"/{posix[0].lower()}{posix[2:]}"
+        if msys not in variants:
+            variants.append(msys)
+    return "(?i:" + "|".join(re.escape(v) for v in variants) + ")"
+
+
 def compile_rules(safety: dict) -> list[tuple[str, re.Pattern[str], str]]:
     """Compile ``catastrophic_denies``. ``${HOME}`` expands to the escaped real home."""
     from .errors import ValidationError
 
-    home = re.escape(_home())
+    home = _home_regex()
     rules = []
     for i, rule in enumerate(safety.get("catastrophic_denies") or []):
         rid = str(rule.get("id", f"rule-{i}"))
@@ -77,8 +96,8 @@ def load_policy(root: Path | None = None):
 
     root = root or config_dir()
     try:
-        safety = yaml.safe_load((root / "policies" / "safety.yaml").read_text(encoding="utf-8")) or {}
-        zones = yaml.safe_load((root / "policies" / "trust-zones.yaml").read_text(encoding="utf-8")) or {}
+        safety = yaml.safe_load((root / "policies" / "safety.yaml").read_text(encoding="utf-8-sig")) or {}
+        zones = yaml.safe_load((root / "policies" / "trust-zones.yaml").read_text(encoding="utf-8-sig")) or {}
     except (OSError, yaml.YAMLError) as exc:
         raise _PolicyError(f"cannot read policy: {type(exc).__name__}") from None
     rules = compile_rules(safety)
@@ -113,15 +132,27 @@ def extract(payload: dict) -> tuple[bool, str, str] | None:
     return None
 
 
+def _normalize_cwd(cwd: str) -> Path:
+    from .paths import IS_WINDOWS, canonical
+
+    if IS_WINDOWS:
+        m = re.match(r"^/([A-Za-z])(/.*|$)", cwd)
+        if m and not Path(cwd).exists():
+            converted = f"{m.group(1).upper()}:{m.group(2) or '/'}"
+            if Path(f"{m.group(1).upper()}:/").exists():
+                cwd = converted
+    return canonical(cwd)
+
+
 def decide(command: str, cwd: str, rules, blocks) -> str | None:
     """Return a deny reason, or None to allow."""
     for _rid, rx, msg in rules:
         if rx.search(command):
             return msg
     if cwd and blocks:
-        from .paths import canonical, is_within
+        from .paths import IS_WINDOWS, is_within
 
-        here = canonical(cwd)
+        here = _normalize_cwd(cwd)
         best: tuple[int, str, list[str]] | None = None
         for prefixes, zone, cmds in blocks:
             for prefix in prefixes:
@@ -129,7 +160,10 @@ def decide(command: str, cwd: str, rules, blocks) -> str | None:
                     best = (len(prefix), zone, cmds)
         if best:
             names = "|".join(re.escape(c) for c in best[2])
-            if re.search(_COMMAND_PREFIX + r"(?:\S*/)?(?:" + names + r")(?:\s|$|;|&|\|)", command):
+            ext = r"(?:\.(?:exe|cmd|bat|ps1))?" if IS_WINDOWS else ""
+            flags = re.IGNORECASE if IS_WINDOWS else 0
+            pat = _COMMAND_PREFIX + r"""["']?(?:\S*[\\/])?(?:""" + names + r")" + ext + r"""["']?(?:\s|$|;|&|\|)"""
+            if re.search(pat, command, flags):
                 return f"'{'/'.join(best[2])}' is blocked inside the '{best[1]}' zone (accident guard, not isolation)."
     return None
 
@@ -181,10 +215,26 @@ def run(raw: str, root: Path | None = None, err=None) -> tuple[bool, str | None]
     return is_agy, decide(command, cwd, rules, blocks)
 
 
+def _read_stdin_utf8() -> str:
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        return buf.read().decode("utf-8", errors="replace")
+    return sys.stdin.read()
+
+
 def main() -> None:
-    raw = sys.stdin.read()
-    is_agy, reason = run(raw)
-    emit(is_agy, reason)
+    from .paths import configure_stdio
+
+    configure_stdio()
+    try:
+        raw = _read_stdin_utf8()
+        is_agy, reason = run(raw)
+        emit(is_agy, reason)
+        sys.stdout.flush()
+    except Exception as exc:  # noqa: BLE001 - a broken guard must never stop all agent work
+        with contextlib.suppress(OSError):
+            sys.stderr.write(f"arei-safety-hook: internal error ({type(exc).__name__}); allowing\n")
+            sys.stderr.flush()
     sys.exit(0)
 
 

@@ -32,6 +32,8 @@ class VaultStatus:
 def _env(cfg: SecretsConfig) -> dict[str, str]:
     env = dict(os.environ)
     env["HOME"] = str(real_home())
+    if IS_WINDOWS:
+        env["USERPROFILE"] = str(real_home())
     if cfg.age_key_file:
         env["SOPS_AGE_KEY_FILE"] = str(cfg.age_key_file)
     return env
@@ -75,7 +77,7 @@ class Vault:
             raise DependencyError("age identity file is missing", hint="restore it or update secrets.age_key_file in manifest.yaml")
         proc = subprocess.run(
             [sops, "--decrypt", str(self.cfg.vault_file)],
-            capture_output=True, text=True, env=_env(self.cfg), check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_env(self.cfg), check=False,
         )
         if proc.returncode != 0:
             raise DependencyError(f"vault: {_classify_sops_failure(proc.stderr)}")
@@ -131,7 +133,8 @@ class Vault:
         keygen = find_executable("age-keygen")
         if not keygen:
             return None
-        proc = subprocess.run([keygen, "-y", str(self.cfg.age_key_file)], capture_output=True, text=True, check=False)
+        proc = subprocess.run([keygen, "-y", str(self.cfg.age_key_file)], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", check=False)
         if proc.returncode != 0:
             return None
         lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
@@ -145,16 +148,22 @@ class Vault:
         base = [sops, "--config", str(self.cfg.sops_config), "--encrypt",
                 "--filename-override", str(self.cfg.vault_file), "--input-type", "yaml", "--output-type", "yaml"]
         if not IS_WINDOWS:
-            proc = subprocess.run(base + ["/dev/stdin"], input=plaintext, capture_output=True, text=True, env=_env(self.cfg), check=False)
+            proc = subprocess.run(base + ["/dev/stdin"], input=plaintext, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", env=_env(self.cfg), check=False)
         else:  # pragma: no cover - exercised on Windows CI only
             # Windows has no /dev/stdin: use an owner-only temp file deleted immediately after.
+            self.cfg.vault_file.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=".vault-", dir=str(self.cfg.vault_file.parent))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(plaintext)
-                proc = subprocess.run(base + [tmp], capture_output=True, text=True, env=_env(self.cfg), check=False)
+                proc = subprocess.run(base + [tmp], capture_output=True, text=True,
+                                      encoding="utf-8", errors="replace", env=_env(self.cfg), check=False)
             finally:
-                os.unlink(tmp)
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
         if proc.returncode != 0:
             raise DependencyError("vault: sops could not encrypt (check .sops.yaml recipients)")
         return proc.stdout
@@ -163,15 +172,21 @@ class Vault:
         sops = _require("sops")
         base = [sops, "--decrypt", "--input-type", "yaml", "--output-type", "yaml"]
         if not IS_WINDOWS:
-            proc = subprocess.run(base + ["/dev/stdin"], input=ciphertext, capture_output=True, text=True, env=_env(self.cfg), check=False)
+            proc = subprocess.run(base + ["/dev/stdin"], input=ciphertext, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", env=_env(self.cfg), check=False)
         else:  # pragma: no cover - exercised on Windows CI only; ciphertext is not sensitive
+            self.cfg.vault_file.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=".vault-verify-", dir=str(self.cfg.vault_file.parent))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(ciphertext)
-                proc = subprocess.run(base + [tmp], capture_output=True, text=True, env=_env(self.cfg), check=False)
+                proc = subprocess.run(base + [tmp], capture_output=True, text=True,
+                                      encoding="utf-8", errors="replace", env=_env(self.cfg), check=False)
             finally:
-                os.unlink(tmp)
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
         if proc.returncode != 0 or (yaml.safe_load(proc.stdout) or {}) != expected:
             raise DependencyError(
                 "vault: new ciphertext did not round-trip with the local identity; vault left unchanged",
@@ -216,7 +231,10 @@ def read_secret_input(prompt: str, *, from_stdin: bool) -> str:
 
     if from_stdin:
         value = sys.stdin.read()
-        value = value[:-1] if value.endswith("\n") else value
+        if value.endswith("\r\n"):
+            value = value[:-2]
+        elif value.endswith("\n"):
+            value = value[:-1]
     else:
         if not sys.stdin.isatty():
             raise ValidationError("no TTY for a hidden prompt; pipe the value and pass --stdin")

@@ -30,7 +30,7 @@ from typing import Any
 from . import __version__
 from .adapters import Locator, adapter_for, loc_from_key, loc_key
 from .config import Config
-from .desired import DesiredState, FileTarget, build
+from .desired import AGY_HOOK_KEY, HOOK_SUFFIX, DesiredState, FileTarget, build
 from .errors import ConflictError, ValidationError
 from .fsutil import (
     ConcurrentChange,
@@ -41,7 +41,7 @@ from .fsutil import (
     sha256_bytes,
     unique_id,
 )
-from .paths import canonical, contract_str, is_within, runs_executable
+from .paths import canonical, contract_str, is_within, mangled_by_posix_shell, path_key, runs_executable
 from .secrets import Vault, redact
 from .snapshots import Crypto, Snapshot, SnapshotWriter, annotate, list_snapshots, load, prune, read_payload
 from .state import Ledger, StateDir, entry_digest, now_iso
@@ -146,6 +146,51 @@ def _record(want: Any, policy: str, project: str | None) -> dict:
     return {"policy": policy, "keys": keys, "digest": entry_digest(want, keys), "project": project}
 
 
+def _repair_hook_command(cur: Any, loc: Locator, want: Any, client: str) -> tuple[dict, str] | None:
+    """An ensure-present hook entry is otherwise left exactly as found. Repair only
+    a command that cannot run in a POSIX shell (such as an unquoted backslash
+    Windows path, which Claude Code's Git Bash turns into ``C:Users...``, or an
+    unquoted path with spaces/shell metacharacters). Every other field keeps its
+    native edits.
+
+    Returns (repaired entry, detail line), or None when nothing needs repair."""
+    if not isinstance(cur, dict) or not isinstance(want, dict):
+        return None
+    if client == "claude" and loc[-1].startswith("@hook:"):
+        new = next((h.get("command") for h in want.get("hooks") or [] if isinstance(h, dict)), None)
+        if not isinstance(new, str) or mangled_by_posix_shell(new):
+            return None
+        suffix = loc[-1][6:]
+        fixed = copy.deepcopy(cur)
+        old = None
+        for h in fixed.get("hooks") or []:
+            cmd = h.get("command") if isinstance(h, dict) else None
+            if isinstance(cmd, str) and runs_executable(cmd, suffix) and mangled_by_posix_shell(cmd):
+                old = old or cmd
+                h["command"] = new
+        return (fixed, f"command: {json.dumps(old)} -> {json.dumps(new)}") if old else None
+    if client == "antigravity" and loc == (AGY_HOOK_KEY,):
+        new = next(
+            (h.get("command") for g in want.get("PreToolUse") or [] if isinstance(g, dict)
+             for h in g.get("hooks") or [] if isinstance(h, dict)),
+            None,
+        )
+        if not isinstance(new, str) or mangled_by_posix_shell(new):
+            return None
+        fixed = copy.deepcopy(cur)
+        old = None
+        for g in fixed.get("PreToolUse") or []:
+            if not isinstance(g, dict):
+                continue
+            for h in g.get("hooks") or []:
+                cmd = h.get("command") if isinstance(h, dict) else None
+                if isinstance(cmd, str) and runs_executable(cmd, HOOK_SUFFIX) and mangled_by_posix_shell(cmd):
+                    old = old or cmd
+                    h["command"] = new
+        return (fixed, f"command: {json.dumps(old)} -> {json.dumps(new)}") if old else None
+    return None
+
+
 def _strip(doc: Any, loc: Locator) -> None:
     """Remove the managed subtree at ``loc``, then prune containers along the
     locator path that are empty. Applied to both sides of the invariant check,
@@ -217,6 +262,9 @@ def plan_file(ft: FileTarget, record: dict | None, current: bytes | None, *, ado
             if cur is None:
                 adapter.put(doc, loc, want.value)
                 changes.append(EntryChange("recreate" if rec else "create", loc, label))
+            elif ft.client in ("claude", "antigravity") and (fix := _repair_hook_command(cur, loc, want.value, ft.client)):
+                adapter.put(doc, loc, fix[0])
+                changes.append(EntryChange("update", loc, label, ["hooks{command}"], [fix[1]]))
             new_entries[key] = {**_record(want.value, "ensure-present", want.project), "label": label}
             continue
         if cur is None:
@@ -297,14 +345,16 @@ def make_plan(cfg: Config, desired: DesiredState, ledger: Ledger, secrets: dict[
     files: list[FilePlan] = []
     new_ledger = Ledger({})
     targets: dict[str, FileTarget] = {str(p): t for p, t in desired.files.items()}
+    seen_norm = {path_key(p) for p in targets}
     # Files AREI owns entries in but no longer targets: plan removal of owned entries.
     for path_str, rec in ledger.files.items():
-        if path_str not in targets:
+        if path_key(path_str) not in seen_norm:
             targets[path_str] = FileTarget(
                 path=Path(path_str), adapter=rec.get("adapter", "json"), client=rec.get("client", "?"),
                 scope=rec.get("scope", "?"), label=rec.get("label", contract_str(path_str)), private=rec.get("scope") != "repo-meta",
                 project=rec.get("project"), delete_if_empty=rec.get("scope") == "workspace",
             )
+            seen_norm.add(path_key(path_str))
     for path_str in sorted(targets):
         ft = targets[path_str]
         current = read_bytes_or_none(ft.path)
@@ -578,7 +628,7 @@ def rollback(cfg: Config, snap_id: str | None = None, *, exact: bool = False, dr
             path = Path(path_str)
             current = read_bytes_or_none(path)
             rec_now = ledger_now.file(path)
-            rec_then = snap.ledger.get(path_str) if snap.ledger else None
+            rec_then = Ledger(snap.ledger).file(path) if snap.ledger else None
             kind = (rec_now or rec_then or {}).get("adapter") or ("toml" if path.suffix == ".toml" else "json")
             label = (rec_now or rec_then or {}).get("label") or contract_str(path_str)
             scope = (rec_now or rec_then or {}).get("scope", "?")
@@ -595,10 +645,13 @@ def rollback(cfg: Config, snap_id: str | None = None, *, exact: bool = False, dr
                 files.append(FilePlan(ft, current, before, [EntryChange("update", ("(file)",), what)] if current != before else [], [],
                                       rec_then, replannable=False, mode=mode_then))
                 if not exact:
+                    old_k = new_ledger.key_for(path)
                     if rec_then:
+                        if old_k and old_k != path_str:
+                            new_ledger.files.pop(old_k, None)
                         new_ledger.files[path_str] = rec_then
-                    else:
-                        new_ledger.files.pop(path_str, None)
+                    elif old_k:
+                        new_ledger.files.pop(old_k, None)
                 continue
             adapter = adapter_for(kind)
             doc = adapter.parse(current, path)
@@ -623,10 +676,13 @@ def rollback(cfg: Config, snap_id: str | None = None, *, exact: bool = False, dr
                 if before is None and _is_empty(kind, adapter.plain(doc)):
                     after = None
             files.append(FilePlan(ft, current, after, changes, [], rec_then, replannable=False, mode=mode_then))
+            old_k = new_ledger.key_for(path)
             if rec_then:
+                if old_k and old_k != path_str:
+                    new_ledger.files.pop(old_k, None)
                 new_ledger.files[path_str] = rec_then
-            else:
-                new_ledger.files.pop(path_str, None)
+            elif old_k:
+                new_ledger.files.pop(old_k, None)
         if exact and not snap.legacy:
             new_ledger = Ledger(json.loads(json.dumps(snap.ledger)))
         plan = Plan(files, new_ledger, None)

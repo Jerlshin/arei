@@ -43,6 +43,103 @@ def test_apply_preserves_unmanaged_content(ready):  # T02, T14
     assert "user-agy" in agy["mcpServers"] and "exa" in agy["mcpServers"]
 
 
+def _arei_hook(doc):
+    return next(g for g in doc["hooks"]["PreToolUse"] if any(runs_executable(h["command"], "arei-safety-hook") for h in g["hooks"]))
+
+
+def test_apply_repairs_a_backslash_hook_command_claude_runs_with_bash(ready):
+    """AREI 3.0.0 wrote C:\\Users\\you\\...\\arei-safety-hook.exe; Claude Code's Git Bash strips the backslashes (exit 127)."""
+    from arei.desired import safety_hook_command
+
+    assert ready.cli("apply").code == 0
+    broken = "C:\\Users\\you\\.local\\bin\\arei-safety-hook.exe"
+    for rel in (".claude/settings.json", ".codex/hooks.json"):
+        doc = ready.json(rel)
+        group = _arei_hook(doc)
+        group["hooks"][0].update(command=broken, timeout=9)  # timeout: a native edit that must survive
+        write(ready.home / rel, doc)
+    agy_doc = ready.json(".gemini/config/hooks.json")
+    agy_doc["arei-safety"]["PreToolUse"][0]["hooks"][0].update(command=broken, timeout=11)
+    write(ready.home / ".gemini/config/hooks.json", agy_doc)
+
+    r = ready.cli("status")
+    assert r.code == 8 and "hooks{command}" in r.out and broken.replace("\\", "\\\\") in r.out
+    assert "Git Bash" in ready.cli("hooks", "status").out
+
+    r = ready.cli("apply")
+    assert r.code == 0, r.err
+    settings = ready.json(".claude/settings.json")
+    hook = _arei_hook(settings)["hooks"][0]
+    assert hook["command"] == safety_hook_command() and hook["timeout"] == 9
+    assert settings["permissions"] == {"allow": ["Bash(ls:*)"]}
+    assert "other-hook" in [h["command"] for g in settings["hooks"]["PreToolUse"] for h in g["hooks"]]
+    agy_hook = ready.json(".gemini/config/hooks.json")["arei-safety"]["PreToolUse"][0]["hooks"][0]
+    assert agy_hook["command"] == safety_hook_command() and agy_hook["timeout"] == 11
+    # Codex hooks are left alone: rewriting the command would revoke Codex's hook trust.
+    assert _arei_hook(ready.json(".codex/hooks.json"))["hooks"][0]["command"] == broken
+    assert "No changes." in ready.cli("apply").out
+    assert ready.cli("status").code == 0
+
+
+def test_apply_repairs_unquoted_space_hook_command(ready):
+    from arei.desired import safety_hook_command
+
+    assert ready.cli("apply").code == 0
+    broken = "/Users/you/my tools/arei-safety-hook"
+    doc = ready.json(".claude/settings.json")
+    _arei_hook(doc)["hooks"][0].update(command=broken, timeout=7)
+    write(ready.home / ".claude/settings.json", doc)
+
+    assert "unquoted shell characters" in ready.cli("hooks", "status").out
+    assert ready.cli("apply").code == 0
+    hook = _arei_hook(ready.json(".claude/settings.json"))["hooks"][0]
+    assert hook["command"] == safety_hook_command() and hook["timeout"] == 7
+
+
+def test_bom_native_files_are_edited_cleanly(ready):
+    """Windows editors and PowerShell often write UTF-8 BOMs into JSON and TOML files."""
+    for rel in (".claude.json", ".claude/settings.json", ".codex/config.toml"):
+        p = ready.home / rel
+        p.write_bytes(b"\xef\xbb\xbf" + p.read_bytes())
+    r = ready.cli("apply")
+    assert r.code == 0, r.err
+    assert "repowise" in ready.json(".claude.json")["mcpServers"]
+    assert "repowise" in ready.toml(".codex/config.toml")["mcp_servers"]
+    assert ready.cli("status").code == 0
+
+
+def test_windows_backslash_project_key_migrates_to_forward_slash_key(ready):
+    """AREI 3.0.0 wrote projects['C:\\...'] in .claude.json; upgrading moves owned entries to projects['C:/...']."""
+    proj = ready.home / "winproj"
+    proj.mkdir()
+    ready.add_project(proj, "web-qa", pid="winproj")
+    assert ready.cli("apply").code == 0
+    # Simulate an existing 3.0.0 backslash project entry owned by the ledger, plus Claude Code's own forward-slash metadata.
+    old_key = proj.as_posix().replace("/", "\\")
+    new_key = proj.as_posix()
+    claude = ready.json(".claude.json")
+    entry = claude["projects"][new_key]["mcpServers"].pop("playwright")
+    claude["projects"][new_key] = {"allowedTools": ["Read"]}
+    claude["projects"][old_key] = {"mcpServers": {"playwright": entry}}
+    write(ready.home / ".claude.json", claude)
+    ledger_p = ready.arei / "state/ledger.json"
+    led = json.loads(ledger_p.read_text(encoding="utf-8"))
+    ents = led["files"][str(ready.home / ".claude.json")]["entries"]
+    old_loc = json.dumps(["projects", old_key, "mcpServers", "playwright"])
+    new_loc = json.dumps(["projects", new_key, "mcpServers", "playwright"])
+    ents[old_loc] = ents.pop(new_loc)
+    write(ledger_p, led)
+
+    r = ready.cli("apply")
+    assert r.code == 0, r.err
+    after = ready.json(".claude.json")
+    if old_key != new_key:
+        assert old_key not in after["projects"]
+    assert "playwright" in after["projects"][new_key]["mcpServers"]
+    assert after["projects"][new_key]["allowedTools"] == ["Read"]
+    assert ready.cli("status").code == 0
+
+
 def test_second_apply_is_a_noop_without_snapshot(ready):  # T03
     assert ready.cli("apply").code == 0
     snaps = sorted((ready.arei / "state/snapshots").iterdir())
@@ -127,7 +224,7 @@ def test_default_configures_only_the_registered_worktree(ready):  # T07 (explici
     assert not (ready.home / "proj-wt/.codex").exists() and not (ready.home / "proj-wt/.agents").exists()
     assert "1 other Git worktree(s)" in r.out
     # Claude shares one project entry across worktrees (keyed by the main checkout)
-    assert "playwright" in ready.json(".claude.json")["projects"][str(proj)]["mcpServers"]
+    assert "playwright" in ready.json(".claude.json")["projects"][proj.as_posix()]["mcpServers"]
 
 
 @requires_git
@@ -139,12 +236,12 @@ def test_profile_change_removes_stale_entries_in_all_worktrees(ready):  # T06, T
     for root in (proj, ready.home / "proj-wt"):
         assert set(ready.toml(str((root / ".codex/config.toml").relative_to(ready.home)))["mcp_servers"]) == {"playwright", "huggingface"}
         assert set(json.loads((root / ".agents/mcp_config.json").read_text())["mcpServers"]) == {"playwright", "huggingface"}
-    assert "playwright" in ready.json(".claude.json")["projects"][str(proj)]["mcpServers"]
+    assert "playwright" in ready.json(".claude.json")["projects"][proj.as_posix()]["mcpServers"]
     ready.add_project(proj, "scholarly-writing")  # replaces the profile list; worktrees: all is kept
     assert ready.cli("apply").code == 0
     for root in (proj, ready.home / "proj-wt"):
         assert not (root / ".codex").exists() and not (root / ".agents").exists()
-    assert str(proj) not in ready.json(".claude.json")["projects"]
+    assert proj.as_posix() not in ready.json(".claude.json")["projects"]
     exclude = (proj / ".git/info/exclude").read_text()
     assert "arei managed block" not in exclude
 
@@ -350,7 +447,7 @@ def test_home_project_gets_claude_overlay_only(ready):
     ready.add_project(ready.home, "research-ml", pid="home")
     codex_before = (ready.home / ".codex/config.toml").read_text()
     assert ready.cli("apply").code == 0
-    assert "huggingface" in ready.json(".claude.json")["projects"][str(ready.home)]["mcpServers"]
+    assert "huggingface" in ready.json(".claude.json")["projects"][ready.home.as_posix()]["mcpServers"]
     cx = ready.toml(".codex/config.toml")
     assert "huggingface" not in cx["mcp_servers"]
     assert not (ready.home / ".agents/mcp_config.json").exists()
@@ -375,13 +472,13 @@ def test_missing_project_entries_are_frozen(ready, tmp_path):
     gone.mkdir()
     ready.add_project(gone, "research-ml")
     assert ready.cli("apply").code == 0
-    assert "huggingface" in ready.json(".claude.json")["projects"][str(gone)]["mcpServers"]
+    assert "huggingface" in ready.json(".claude.json")["projects"][gone.as_posix()]["mcpServers"]
     import shutil
 
     shutil.rmtree(gone)
     r = ready.cli("apply")
     assert r.code == 0 and "not found" in r.out
-    assert "huggingface" in ready.json(".claude.json")["projects"][str(gone)]["mcpServers"]
+    assert "huggingface" in ready.json(".claude.json")["projects"][gone.as_posix()]["mcpServers"]
 
 
 def test_restricted_project_gets_no_capabilities_and_loses_owned_ones(ready):
@@ -389,11 +486,11 @@ def test_restricted_project_gets_no_capabilities_and_loses_owned_ones(ready):
     proj.mkdir()
     ready.add_project(proj, "research-ml", pid="client")
     assert ready.cli("apply").code == 0
-    assert "huggingface" in ready.json(".claude.json")["projects"][str(proj)]["mcpServers"]
+    assert "huggingface" in ready.json(".claude.json")["projects"][proj.as_posix()]["mcpServers"]
     ready.add_project(proj, "restricted", pid="client")
     r = ready.cli("apply")
     assert r.code == 0 and "BLOCKED" in r.out
-    assert str(proj) not in ready.json(".claude.json")["projects"]
+    assert proj.as_posix() not in ready.json(".claude.json")["projects"]
 
 
 @posix_only

@@ -31,7 +31,7 @@ from pathlib import Path
 from .config import Config
 from .desired import compose
 from .errors import UnsupportedError
-from .paths import IS_WINDOWS, canonical, contract_str, expand_path
+from .paths import IS_WINDOWS, canonical, contract_str, expand_path, find_executable
 
 
 @dataclass
@@ -112,7 +112,11 @@ def run(cfg: Config, argv: list[str], *, cwd: Path | None = None) -> int:
             )
         env["AREI_RESTRICTED"] = "1"
     if IS_WINDOWS:
-        return subprocess.call(argv, env=env)
+        exe = find_executable(argv[0]) or argv[0]
+        try:
+            return subprocess.call([exe, *argv[1:]], env=env)
+        except FileNotFoundError:
+            raise UnsupportedError(f"command not found: {argv[0]}") from None
     sys.stdout.flush()
     sys.stderr.flush()
     try:

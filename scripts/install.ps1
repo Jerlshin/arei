@@ -11,7 +11,13 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 # --reinstall rebuilds even when the version number is unchanged (uv caches built wheels).
 uv tool install --python $Python --force --reinstall $Source
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-arei version
+$areiBin = Get-Command arei -ErrorAction SilentlyContinue
+if ($areiBin) {
+    & $areiBin.Source version
+} elseif (Test-Path "$HOME\.local\bin\arei.exe") {
+    & "$HOME\.local\bin\arei.exe" version
+    Write-Host "note: add '$HOME\.local\bin' to PATH (or run 'uv tool update-shell') and open a new terminal"
+}
 foreach ($tool in "sops", "age") {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
         Write-Host "note: '$tool' not found; it is needed only for the SOPS+age vault"

@@ -14,7 +14,7 @@ from typing import Any
 from .adapters import Locator
 from .config import Config, ProjectIntent
 from .gitutil import RepoInfo, is_tracked, repo_info
-from .paths import IS_WINDOWS, canonical, contract_str, find_executable, real_home
+from .paths import IS_WINDOWS, canonical, contract_str, find_executable, hook_command, real_home
 from .render import render
 
 HOOK_SUFFIX = "arei-safety-hook"
@@ -75,13 +75,16 @@ class DesiredState:
 
 
 def safety_hook_command() -> str:
+    # Prefer the stable user-bin path so native hook definitions (and Codex
+    # trust hashes) do not change when the package is reinstalled.
+    stable = real_home() / ".local" / "bin" / ("arei-safety-hook.exe" if IS_WINDOWS else "arei-safety-hook")
     found = find_executable("arei-safety-hook")
-    if found:
-        # Prefer the stable user-bin path so native hook definitions (and Codex
-        # trust hashes) do not change when the package is reinstalled.
-        stable = real_home() / ".local" / "bin" / ("arei-safety-hook.exe" if IS_WINDOWS else "arei-safety-hook")
-        return str(stable) if stable.exists() else found
-    return str(real_home() / ".local" / "bin" / ("arei-safety-hook.exe" if IS_WINDOWS else "arei-safety-hook"))
+    if found and not stable.exists():
+        p = Path(found)
+        if IS_WINDOWS and p.exists() and not p.is_symlink():
+            p = canonical(p)
+        return hook_command(p)
+    return hook_command(stable)
 
 
 def hook_groups(cmd: str) -> dict[str, Any]:
@@ -176,7 +179,7 @@ def build(cfg: Config, secrets: dict[str, str], *, include_hooks: bool = True) -
     # ---------------------------------------------------------------- Codex
     cx = cfg.targets.codex
     codex_installed = bool(cx and (cx.config.exists() or cx.config.parent.is_dir()))
-    codex_trust: dict[str, str] = {}
+    codex_trust: dict[Path, str] = {}
     if cx and codex_installed:
         ft = target(cx.config, adapter="toml", client="codex", scope="home", label="codex config", private=True,
                     managed_prefixes=(("mcp_servers",),))
@@ -193,8 +196,8 @@ def build(cfg: Config, secrets: dict[str, str], *, include_hooks: bool = True) -
         try:
             import tomllib
 
-            doc = tomllib.loads(cx.config.read_text(encoding="utf-8")) if cx.config.exists() else {}
-            codex_trust = {str(canonical(k)): str((v or {}).get("trust_level", "")) for k, v in (doc.get("projects") or {}).items()}
+            doc = tomllib.loads(cx.config.read_text(encoding="utf-8-sig")) if cx.config.exists() else {}
+            codex_trust = {canonical(k): str((v or {}).get("trust_level", "")) for k, v in (doc.get("projects") or {}).items()}
         except Exception:  # noqa: BLE001 - malformed file is reported by the planner
             codex_trust = {}
     elif cx:
@@ -261,7 +264,7 @@ def build(cfg: Config, secrets: dict[str, str], *, include_hooks: bool = True) -
             for s in domain:
                 r = render(s, cfg.servers[s], "claude", "home", secrets, claude_profile=ct.name)
                 if r.ok:
-                    ft.entries[("projects", str(key_root), "mcpServers", s)] = DesiredEntry(r.entry, label=f"mcp {s} @ {p.id}", project=p.id)
+                    ft.entries[("projects", key_root.as_posix(), "mcpServers", s)] = DesiredEntry(r.entry, label=f"mcp {s} @ {p.id}", project=p.id)
                 else:
                     pp.skipped.setdefault(s, f"claude: {r.reason}")
 
@@ -299,7 +302,7 @@ def build(cfg: Config, secrets: dict[str, str], *, include_hooks: bool = True) -
                             diags.append(Diagnostic("info", f"project '{p.id}': codex '{s}': {d}"))
                     if ft.entries:
                         excluded.append("/" + "/".join(CODEX_WS_FILE))
-                    trust = codex_trust.get(str(canonical(root)), "")
+                    trust = codex_trust.get(canonical(root), "")
                     if ft.entries and trust != "trusted":
                         diags.append(Diagnostic("warn", f"project '{p.id}': Codex ignores {contract_str(str(path))} until the project is trusted in Codex"))
             # Antigravity workspace file
