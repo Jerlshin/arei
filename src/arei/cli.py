@@ -18,7 +18,7 @@ from . import CONFIG_SCHEMA_VERSION, __version__
 from .config import Config, dump_yaml, load_config, load_yaml, portable
 from .errors import AreiError, ConflictError, DriftDetected, UnsupportedError, ValidationError
 from .fsutil import FileLock, atomic_write, secure_mkdir
-from .paths import canonical, config_dir, contract_str, expand_path, real_home
+from .paths import canonical, config_dir, configure_stdio, contract_str, expand_path, real_home
 
 
 def _out(*a) -> None:
@@ -26,14 +26,14 @@ def _out(*a) -> None:
 
 
 def _cfg(args) -> Config:
-    return load_config(Path(args.config).expanduser() if getattr(args, "config", None) else None)
+    return load_config(expand_path(args.config) if getattr(args, "config", None) else None)
 
 
 # --------------------------------------------------------------------------- init / migrate / validate
 
 
 def cmd_init(args) -> int:
-    root = Path(args.config).expanduser() if args.config else config_dir()
+    root = expand_path(args.config) if args.config else config_dir()
     if (root / "manifest.yaml").exists():
         raise ConflictError(f"{contract_str(str(root))} already has a configuration", hint="use `arei migrate` or `arei apply`")
     tpl = resources.files("arei.templates")
@@ -69,7 +69,7 @@ def cmd_init(args) -> int:
 def cmd_migrate(args) -> int:
     from .migrate import migrate
 
-    root = Path(args.config).expanduser() if args.config else config_dir()
+    root = expand_path(args.config) if args.config else config_dir()
     return migrate(root, dry_run=args.dry_run, config_only=args.config_only, out=_out)
 
 
@@ -244,7 +244,7 @@ def cmd_profile(args) -> int:
     # apply: v2 compatibility; records intent in projects.yaml, then reconciles everything
     if not args.profiles:
         raise ValidationError("at least one profile is required")
-    path = Path(args.path).expanduser() if args.path else Path.cwd()
+    path = expand_path(args.path) if args.path else Path.cwd()
     if not path.is_dir():
         raise ValidationError(f"{contract_str(str(path))} is not a directory")
     from .engine import apply
@@ -268,7 +268,7 @@ def cmd_project(args) -> int:
     if args.action == "add":
         if not args.path or not args.profile:
             raise ValidationError("usage: arei project add PATH --profile NAME [--profile NAME ...] [--id ID]")
-        path = Path(args.path).expanduser()
+        path = expand_path(args.path)
         if not path.is_dir():
             raise ValidationError(f"{contract_str(str(path))} is not a directory")
         with FileLock(cfg.root / "state" / "arei.lock", timeout=10.0):
@@ -294,7 +294,7 @@ def cmd_project(args) -> int:
 def cmd_zones(args) -> int:
     cfg = _cfg(args)
     if args.path:
-        p = canonical(Path(args.path).expanduser())
+        p = canonical(expand_path(args.path))
         z = cfg.zone_for(p)
         proj = cfg.project_for(p)
         _out(f"{contract_str(str(p))}: zone '{z}' ({cfg.zones[z].classification if z in cfg.zones else '?'})"
@@ -471,7 +471,7 @@ def cmd_uninstall(args) -> int:
     """Remove AREI-owned entries and rules links from native files; config, vault, snapshots and skill mirrors stay."""
     from .desired import DesiredState
     from .engine import describe, execute, load_secrets, make_plan
-    from .linkage import rules_status
+    from .linkage import COPY_MARKER, rules_status
     from .state import StateDir
 
     cfg = _cfg(args)
@@ -499,6 +499,12 @@ def cmd_uninstall(args) -> int:
         for r in links:
             if r.dest.is_symlink():
                 r.dest.unlink()
+            elif r.dest.is_file():
+                try:
+                    if r.dest.read_text(encoding="utf-8").startswith(COPY_MARKER):
+                        r.dest.unlink()
+                except OSError:
+                    pass
     _out(f"Uninstalled from native clients. Configuration, vault and snapshots remain in {contract_str(str(cfg.root))}.")
     _out("Remove the package with `uv tool uninstall arei`; delete the config directory yourself once you no longer need it.")
     return 0
@@ -583,7 +589,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_secrets)
     s = sub.add_parser("hooks", help="Show or test the accident-guard hook")
     s.add_argument("action", choices=["status", "test"])
-    s.add_argument("--command", help="hook executable to test (default: the installed one)")
+    s.add_argument("--command", help="hook command to test, as written in a client's hook settings; run through the client shell (default: the one AREI installs)")
     s.set_defaults(fn=cmd_hooks)
     s = sub.add_parser("rules", help="Shared rules file links")
     s.add_argument("action", choices=["status", "link"])
@@ -617,6 +623,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_stdio()
     args = build_parser().parse_args(argv)
     try:
         return int(args.fn(args) or 0)

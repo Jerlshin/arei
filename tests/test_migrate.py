@@ -75,11 +75,11 @@ def v2_install(sb, *, vault: bool):
                      "github": {"type": "http", "url": "https://api.githubcopilot.com/mcp/", "headers": {"Authorization": f"Bearer {tok['GITHUB_MCP_PAT']}"}},
                      "exa": {"type": "http", "url": "https://mcp.exa.ai/mcp"},
                      "mine": {"type": "stdio", "command": "mine"}}
-    overlays = {str(lab): {"mcpServers": {"huggingface": {"type": "http", "url": "https://huggingface.co/mcp"},
+    overlays = {lab.as_posix(): {"mcpServers": {"huggingface": {"type": "http", "url": "https://huggingface.co/mcp"},
                                           "google-developer-knowledge": {"type": "http", "url": "https://developerknowledge.googleapis.com/mcp",
                                                                          "headers": {"X-Goog-Api-Key": tok["DEVELOPERKNOWLEDGE_API_KEY"]}}}},
-                str(h): {"mcpServers": {"huggingface": {"type": "http", "url": "https://huggingface.co/mcp"}}},
-                str(work): {"mcpServers": {"tavily": {"type": "stdio", "command": "npx", "args": ["-y", "tavily-mcp@latest"], "env": {}}}},
+                h.as_posix(): {"mcpServers": {"huggingface": {"type": "http", "url": "https://huggingface.co/mcp"}}},
+                work.as_posix(): {"mcpServers": {"tavily": {"type": "stdio", "command": "npx", "args": ["-y", "tavily-mcp@latest"], "env": {}}}},
                 "/unregistered": {"mcpServers": {"exa": {"type": "http", "url": "https://mcp.exa.ai/mcp"}}}}
     for cfg in (h / ".claude.json", h / ".claude-work/.claude.json"):
         write(cfg, {"numStartups": 1, "mcpServers": claude_global, "projects": overlays})
@@ -190,12 +190,12 @@ def test_first_apply_after_migration(sb):
     assert claude["mcpServers"]["context7"]["args"] == ["-y", "@upstash/context7-mcp@latest"]  # migrate keeps launchers; pinning is a reviewed edit
     assert claude["mcpServers"]["mine"] == {"type": "stdio", "command": "mine"}
     # lab keeps both servers (google-dev intent recovered from v2 metadata)
-    assert set(claude["projects"][str(lab)]["mcpServers"]) == {"huggingface", "google-developer-knowledge"}
+    assert set(claude["projects"][lab.as_posix()]["mcpServers"]) == {"huggingface", "google-developer-knowledge"}
     # home keeps its Claude overlay; the v2 home workspace file with a token is gone
-    assert "huggingface" in claude["projects"][str(h)]["mcpServers"]
+    assert "huggingface" in claude["projects"][h.as_posix()]["mcpServers"]
     assert not (h / ".agents/mcp_config.json").exists()
     # the guarded employer project still has its capabilities, minus nothing blocked
-    assert "tavily" in claude["projects"][str(work)]["mcpServers"]
+    assert "tavily" in claude["projects"][work.as_posix()]["mcpServers"]
     # the unregistered overlay is left as it was
     assert claude["projects"]["/unregistered"]["mcpServers"]["exa"] == {"type": "http", "url": "https://mcp.exa.ai/mcp"}
     # v2 had written credentials into the lab's workspace files: kept, owner-only (local-file fallback)

@@ -81,7 +81,7 @@ class JsonAdapter(Adapter):
         if data is None or not data.strip():
             return {}
         try:
-            doc = json.loads(data.decode("utf-8"))
+            doc = json.loads(data.decode("utf-8-sig"))
         except UnicodeDecodeError:
             raise ValidationError(f"{contract_str(str(path))}: not valid UTF-8") from None
         except json.JSONDecodeError as exc:
@@ -189,8 +189,8 @@ class TomlAdapter(Adapter):
     kind = "toml"
 
     def parse(self, data: bytes | None, path: Path) -> Any:
-        text = "" if data is None else data.decode("utf-8", errors="strict")
         try:
+            text = "" if data is None else data.decode("utf-8-sig", errors="strict")
             return tomlkit.parse(text)
         except TOMLKitError as exc:
             line = getattr(exc, "line", None)
@@ -209,7 +209,7 @@ class TomlAdapter(Adapter):
         import tomllib
 
         try:
-            return tomllib.loads(data.decode("utf-8"))
+            return tomllib.loads(data.decode("utf-8-sig"))
         except tomllib.TOMLDecodeError as exc:
             raise ValidationError(f"{contract_str(str(path))}: rendered TOML does not parse ({exc})") from None
 
@@ -269,7 +269,7 @@ class TextBlockAdapter(Adapter):
     kind = "text-block"
 
     def parse(self, data: bytes | None, path: Path) -> Any:
-        return [] if data is None else data.decode("utf-8", errors="replace").splitlines()
+        return [] if data is None else data.decode("utf-8-sig", errors="replace").splitlines()
 
     def dump(self, doc: Any) -> bytes:
         return ("\n".join(doc) + "\n").encode("utf-8") if doc else b""
@@ -304,7 +304,7 @@ class TextBlockAdapter(Adapter):
                 doc.pop()
 
     def validate_bytes(self, data: bytes, path: Path) -> Any:
-        return data.decode("utf-8", errors="replace").splitlines()
+        return data.decode("utf-8-sig", errors="replace").splitlines()
 
 
 ADAPTERS: dict[str, Adapter] = {"json": JsonAdapter(), "toml": TomlAdapter(), "text-block": TextBlockAdapter()}

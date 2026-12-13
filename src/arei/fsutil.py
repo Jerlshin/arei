@@ -130,7 +130,8 @@ def atomic_write(
     if private:
         mode &= 0o700
     tmp = target.with_name(f".{target.name}.arei-tmp-{os.getpid()}-{secrets.token_hex(3)}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode)
+    open_mode = 0o600 if IS_WINDOWS else mode
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), open_mode)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
@@ -172,14 +173,29 @@ def atomic_symlink(target: str, link: Path) -> None:
     """Point ``link`` at ``target`` without a window where ``link`` is missing."""
     tmp = link.with_name(f".{link.name}.arei-tmp-{secrets.token_hex(3)}")
     os.symlink(target, tmp)
-    os.replace(tmp, link)
+    try:
+        os.replace(tmp, link)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def remove_file(path: Path) -> None:
-    try:
-        resolve_write_target(path).unlink()
-    except FileNotFoundError:
-        pass
+    target = resolve_write_target(path)
+    attempts = 20 if IS_WINDOWS else 1
+    for i in range(attempts):
+        try:
+            target.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if i == attempts - 1:
+                raise
+            time.sleep(0.05)
 
 
 class FileLock:
@@ -192,7 +208,7 @@ class FileLock:
 
     def acquire(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
         deadline = time.monotonic() + max(self.timeout, 0.0)
         while True:
             try:
@@ -213,7 +229,10 @@ class FileLock:
         try:  # holder note for diagnostics only; not needed for correctness
             os.ftruncate(fd, 0)
             os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, f"pid={os.getpid()} since={dt.datetime.now(dt.timezone.utc).isoformat()}\n".encode())
+            # On Windows byte 0 is mandatorily locked by msvcrt.locking, so prefix a
+            # 1-byte sentinel allowing waiting processes to read the note from offset 1.
+            prefix = b" " if IS_WINDOWS else b""
+            os.write(fd, prefix + f"pid={os.getpid()} since={dt.datetime.now(dt.timezone.utc).isoformat()}\n".encode())
         except OSError:
             pass
         self._fd = fd
@@ -233,7 +252,7 @@ class FileLock:
     @staticmethod
     def _holder(fd: int) -> str:
         try:
-            os.lseek(fd, 0, os.SEEK_SET)
+            os.lseek(fd, 1 if IS_WINDOWS else 0, os.SEEK_SET)
             text = os.read(fd, 200).decode("utf-8", "replace").strip()
         except OSError:
             return ""

@@ -31,10 +31,12 @@ def rules_targets(cfg: Config) -> list[Path]:
     for t in (cfg.targets.codex, cfg.targets.antigravity):
         if t and t.rules:
             out.append(t.rules)
-    seen, uniq = set(), []
+    seen: set[Path] = set()
+    uniq: list[Path] = []
     for p in out:
-        if str(p) not in seen:
-            seen.add(str(p))
+        cp = canonical(p)
+        if cp not in seen:
+            seen.add(cp)
             uniq.append(p)
     return uniq
 
@@ -80,6 +82,8 @@ def rules_link(cfg: Config, *, dry_run: bool = False) -> list[LinkState]:
         if st.state in ("missing", "broken", "stale-copy"):
             if not dry_run:
                 if IS_WINDOWS:
+                    if st.dest.is_symlink():
+                        st.dest.unlink()
                     atomic_write(st.dest, (COPY_MARKER + src.read_text(encoding="utf-8")).encode("utf-8"), mode=0o644)
                 else:
                     atomic_symlink(str(src), st.dest)
@@ -107,7 +111,7 @@ def skills_status(cfg: Config) -> list[LinkState]:
             continue
         for d in [canonical_dir, *mirrors]:
             dest = d / name
-            if dest == src:
+            if canonical(dest) == canonical(src):
                 continue
             if dest.is_symlink() and not dest.exists():
                 out.append(LinkState(dest, "broken", f"skill '{name}'"))

@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Windows: the accident-guard hook never ran in Claude Code. AREI wrote its command as `C:\Users\you\.local\bin\arei-safety-hook.exe`, and Claude Code runs hook commands with Git Bash, which strips unquoted backslashes (`C:Usersyou...: command not found`, exit 127). Hook commands are now written with forward slashes, and double-quoted with POSIX-safe escaping when the path contains whitespace or shell metacharacters. `arei apply` repairs broken existing Claude Code and Antigravity hook entries (leaving Codex untouched to preserve hook trust), and `arei status`, `arei hooks status` and `arei doctor` report them.
+- `arei hooks test` runs the hook command through the client shell (`/bin/sh`, or Git Bash on Windows, with fallback discovery for Scoop/Chocolatey shims and standard install paths) instead of executing it directly, so it fails where the client would.
+- Windows: per-project MCP servers were written under `projects["C:\\Users\\you\\..."]` in Claude Code's `.claude.json`, but Claude Code keys projects as `C:/Users/you/...`, so registered projects never got their servers. They are now written under the forward-slash key, and the next `arei apply` moves entries written under the old key.
+- Windows: `arei-safety-hook`, `arei` and `arei-memory` now configure UTF-8 on standard streams and subprocesses instead of relying on the Windows ANSI codepage (which mangled non-ASCII hook payloads and crashed `arei-memory` on UTF-8 pipes), and `arei-safety-hook` matches `${HOME}`, blocked commands, and MSYS2 working directories across backslash, forward-slash and `/c/...` path forms.
+- Windows: `arei migrate` no longer creates a directory symlink during validation (which failed with `WinError 1314` without Developer Mode or elevation), and `portable()` / `contract_str()` now recognise Windows backslash paths and drive-letter casing.
+- Windows: `arei probe` and `arei run` now resolve `.cmd`/`.bat` launchers such as `npx` via `find_executable()` (and `arei run` reports missing commands cleanly with exit 6), `arei uninstall` removes Windows managed rules copies, UTF-8 BOM native/config files are accepted, and case/separator differences in paths no longer split ledger or trust lookups.
+
 ## [3.0.0] - 2026-12-08
 
 A rewrite of the AREI v2 shell-and-Python tooling as one installable package, resolving the 19 findings of an independent audit ([details](docs/audit-resolution.md)).

@@ -16,6 +16,7 @@ from typing import Any
 from . import STATE_SCHEMA_VERSION, __version__
 from .errors import RecoveryRequired, ValidationError
 from .fsutil import atomic_write, secure_mkdir
+from .paths import IS_WINDOWS, path_key
 
 
 def now_iso() -> str:
@@ -73,7 +74,7 @@ class StateDir:
 
     def _read(self, path: Path) -> dict | None:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
             return None
         except (ValueError, UnicodeDecodeError):
@@ -129,11 +130,23 @@ class Ledger:
 
     files: dict[str, dict] = field(default_factory=dict)
 
-    def file(self, path: Path) -> dict | None:
-        return self.files.get(str(path))
+    def key_for(self, path: Path | str) -> str | None:
+        s = str(path)
+        if s in self.files:
+            return s
+        if IS_WINDOWS:
+            want = path_key(s)
+            for k in self.files:
+                if path_key(k) == want:
+                    return k
+        return None
 
-    def entries(self, path: Path) -> dict[str, dict]:
-        return (self.files.get(str(path)) or {}).get("entries") or {}
+    def file(self, path: Path | str) -> dict | None:
+        k = self.key_for(path)
+        return self.files.get(k) if k is not None else None
+
+    def entries(self, path: Path | str) -> dict[str, dict]:
+        return (self.file(path) or {}).get("entries") or {}
 
     def copy(self) -> Ledger:
         return Ledger(json.loads(json.dumps(self.files)))

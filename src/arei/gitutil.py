@@ -23,9 +23,10 @@ def _git(args: list[str], cwd: Path) -> str | None:
     git = find_executable("git")
     if not git:
         return None
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     try:
-        proc = subprocess.run([git, *args], cwd=cwd, capture_output=True, text=True, timeout=10, env=env, check=False)
+        proc = subprocess.run([git, *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=10, env=env, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return proc.stdout if proc.returncode == 0 else None
@@ -73,7 +74,7 @@ def is_ignored(root: Path, rel: str) -> bool:
     git = find_executable("git")
     if not git:
         return False
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     try:
         proc = subprocess.run([git, "check-ignore", "-q", "--", rel], cwd=root, capture_output=True, timeout=10, env=env, check=False)
     except (OSError, subprocess.TimeoutExpired):

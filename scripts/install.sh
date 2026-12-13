@@ -11,7 +11,12 @@ fi
 src="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 # --reinstall rebuilds even when the version number is unchanged (uv caches built wheels).
 uv tool install --python "${AREI_PYTHON:-3.12}" --force --reinstall "$src"
-arei version
+if command -v arei >/dev/null 2>&1; then
+  arei version
+elif [ -x "$HOME/.local/bin/arei" ]; then
+  "$HOME/.local/bin/arei" version
+  echo "note: add '$HOME/.local/bin' to PATH (or run 'uv tool update-shell') and open a new shell" >&2
+fi
 for tool in sops age; do
   command -v "$tool" >/dev/null 2>&1 || echo "note: '$tool' not found; it is needed only for the SOPS+age vault" >&2
 done

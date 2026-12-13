@@ -20,6 +20,7 @@ Credential values are never printed; error text is redacted.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import queue
@@ -31,6 +32,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from . import __version__
+from .paths import find_executable
 from .render import render
 from .secrets import redact
 
@@ -52,19 +54,24 @@ class _Stdio:
     def __init__(self, command: str, args: list[str], env: dict[str, str], timeout: float):
         full_env = dict(os.environ)
         full_env.update(env)
-        self.p = subprocess.Popen([command, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  env=full_env, text=True, encoding="utf-8", bufsize=1)
+        exe = find_executable(command) or command
+        self.p = subprocess.Popen([exe, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  env=full_env, text=True, encoding="utf-8", errors="replace", bufsize=1)
         self.q: queue.Queue = queue.Queue()
         self.timeout = timeout
         threading.Thread(target=self._reader, daemon=True).start()
 
     def _reader(self) -> None:
         assert self.p.stdout is not None
-        for line in self.p.stdout:
-            line = line.strip()
-            if line:
-                self.q.put(line)
-        self.q.put(None)
+        try:
+            for line in self.p.stdout:
+                line = line.strip()
+                if line:
+                    self.q.put(line)
+        except OSError:
+            pass
+        finally:
+            self.q.put(None)
 
     def send(self, msg: dict) -> None:
         assert self.p.stdin is not None
@@ -99,6 +106,12 @@ class _Stdio:
             self.p.wait(timeout=5)
         except Exception:  # noqa: BLE001
             self.p.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                self.p.wait(timeout=2)
+        finally:
+            if self.p.stdout:
+                with contextlib.suppress(OSError):
+                    self.p.stdout.close()
 
 
 class _Http:

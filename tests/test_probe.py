@@ -125,3 +125,18 @@ def test_http_authorised_and_unauthorised(http_url):
 def test_probe_cli_validates_arguments(ready):
     assert ready.cli("probe", "--server", "nope").code == 2
     assert ready.cli("probe", "--call", "x").code == 2
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd launcher resolution")
+def test_stdio_probe_resolves_cmd_launcher_on_path(tmp_path, monkeypatch):
+    """On Windows, npm/npx shims are .cmd files; bare command names must resolve via PATHEXT."""
+    script = tmp_path / "fake_mcp.py"
+    script.write_text(FAKE_STDIO, encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "fake-mcp-shim.cmd"
+    shim.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8", newline="")
+    monkeypatch.setenv("PATH", str(bin_dir) + ";" + (sys.modules["os"].environ.get("PATH", "")))
+    spec = {"transport": "stdio", "command": "fake-mcp-shim", "args": [], "healthcheck": {"min_tools": 5, "expected_tools": ["t0"]}}
+    r = probe("fake-cmd", spec, {})
+    assert r.state == "healthy" and r.tools == 5, r

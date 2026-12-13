@@ -12,12 +12,25 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePath
 
 IS_WINDOWS = os.name == "nt"
 
 _PLACEHOLDER_RE = re.compile(r"\$\{(HOME|AREI_HOME)\}")
+
+
+def configure_stdio() -> None:
+    """Force UTF-8 on real standard streams so Windows codepages never crash or mojibake I/O."""
+    for name in ("stdin", "stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        reconf = getattr(stream, "reconfigure", None)
+        if reconf is not None:
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
 
 
 def real_home() -> Path:
@@ -84,12 +97,28 @@ def contract_str(value: str) -> str:
     for sep in ("/", "\\"):
         if value.startswith(home + sep):
             return "~" + value[len(home):]
+    if IS_WINDOWS:
+        home_norm = home.replace("\\", "/").rstrip("/")
+        val_norm = value.replace("\\", "/")
+        if val_norm.lower() == home_norm.lower():
+            return "~"
+        if val_norm.lower().startswith(home_norm.lower() + "/"):
+            return "~" + value[len(home_norm):]
     return value
 
 
 def canonical(path: str | os.PathLike[str]) -> Path:
     """Absolute, symlink-resolved path (does not require existence)."""
-    return Path(os.path.realpath(os.path.abspath(expand_path(path))))
+    resolved = os.path.realpath(os.path.abspath(expand_path(path)))
+    if IS_WINDOWS and len(resolved) >= 2 and resolved[1] == ":":
+        resolved = resolved[0].upper() + resolved[1:]
+    return Path(resolved)
+
+
+def path_key(path: str | os.PathLike[str]) -> str:
+    """Case- and separator-normalised lookup key on Windows; exact string on POSIX."""
+    s = os.fspath(path)
+    return os.path.normcase(os.path.normpath(s)) if IS_WINDOWS else s
 
 
 def is_within(child: Path, parent: Path) -> bool:
@@ -104,7 +133,9 @@ def find_executable(name: str) -> str | None:
     """Locate ``name`` on PATH plus the conventional user bin directory."""
     if os.path.isabs(name) or os.sep in name or (os.altsep and os.altsep in name):
         candidate = expand_str(name)
-        return candidate if os.path.isfile(candidate) and os.access(candidate, os.X_OK) else None
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+        return shutil.which(candidate)
     found = shutil.which(name)
     if found:
         return found
@@ -115,19 +146,204 @@ def find_executable(name: str) -> str | None:
 
 
 _WINDOWS_LAUNCHER_SUFFIXES = (".exe", ".cmd", ".bat")
+_SAFE_UNQUOTED_RE = re.compile(r"^[A-Za-z0-9_./:-]+$")
+_WINDOWS_BACKSLASH_PATH_RE = re.compile(r"^(?:[A-Za-z]:\\|\\\\)")
+_UNQUOTED_POSIX_META_RE = re.compile(r"""['"()&;|<>$`*?\[\]!#{}]""")
+
+
+def _strip_exe_suffix(base: str) -> str:
+    if base.lower().endswith(_WINDOWS_LAUNCHER_SUFFIXES):
+        return base.rsplit(".", 1)[0]
+    return base
+
+
+def _looks_like_unquoted_space_path(c: str) -> bool:
+    if re.search(r"\\\s", c):
+        return False
+    first = c.split()[0]
+    rest = c[len(first):].lstrip()
+    if not rest or rest.startswith(("-", "/", "~")) or re.match(r"^[A-Za-z]:[\\/]", rest):
+        return False
+    if "/" not in rest and "\\" not in rest:
+        return False
+    if first.lower().endswith(_WINDOWS_LAUNCHER_SUFFIXES):
+        return False
+    return first.startswith("/") or bool(re.match(r"^[A-Za-z]:/", first))
+
+
+def _name_matches(candidate_path: str, name: str) -> bool:
+    if not candidate_path:
+        return False
+    base = _strip_exe_suffix(re.split(r"[\\/]", candidate_path)[-1])
+    return base.lower() == name.lower() if IS_WINDOWS else base == name
+
+
+def command_executable(command: str) -> str:
+    """The executable a hook ``command`` names: its first shell word, or its leading quoted string.
+
+    Also handles POSIX backslash-escaped spaces (``/home/you/my\\ tools/x``) and
+    unquoted paths containing spaces when there are no trailing option flags.
+    """
+    c = command.strip()
+    if not c:
+        return ""
+    if c[0] == "'":
+        end = c.find("'", 1)
+        return c[1:end] if end > 0 else c[1:]
+    if c[0] == '"':
+        i = 1
+        out: list[str] = []
+        while i < len(c):
+            ch = c[i]
+            if ch == "\\" and i + 1 < len(c) and c[i + 1] in ('"', "$", "`", "\\"):
+                out.append(c[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                break
+            out.append(ch)
+            i += 1
+        return "".join(out)
+    # Unquoted Windows backslash path (possibly containing spaces, without option flags)
+    if _WINDOWS_BACKSLASH_PATH_RE.match(c):
+        parts = re.split(r"\s+(?=-)", c, maxsplit=1)
+        return parts[0].strip()
+    # Unquoted POSIX path with backslash-escaped spaces
+    if re.search(r"\\\s", c):
+        out = []
+        i = 0
+        while i < len(c):
+            if c[i] == "\\" and i + 1 < len(c):
+                out.append(c[i + 1])
+                i += 2
+            elif c[i].isspace():
+                break
+            else:
+                out.append(c[i])
+                i += 1
+        return "".join(out)
+    # Unquoted forward-slash path that accidentally contains spaces (no option flags)
+    if _looks_like_unquoted_space_path(c):
+        return re.split(r"\s+(?=-)", c, maxsplit=1)[0].strip()
+    return c.split()[0]
 
 
 def runs_executable(command: str, name: str) -> bool:
     """True if a hook ``command`` runs the executable ``name``.
 
-    Compares the last path component, ignoring surrounding quotes and a
-    Windows launcher suffix (uv installs ``name.exe`` there), so the same
-    hook entry is recognised on every platform. Case-insensitive on Windows.
+    Compares the last path component of the command's executable, ignoring
+    surrounding quotes, trailing arguments and a Windows launcher suffix
+    (uv installs ``name.exe`` there), so the same hook entry is recognised on
+    every platform. Case-insensitive on Windows.
+    """
+    exe = command_executable(command)
+    if _name_matches(exe, name):
+        return True
+    c = command.strip()
+    if c and c[0] not in ('"', "'") and _name_matches(c, name):
+        return True
+    return False
+
+
+def hook_command(executable: PurePath) -> str:
+    """Render an executable path as a hook ``command`` that every client shell runs.
+
+    Clients hand hook commands to a shell, and on Windows Claude Code's shell is
+    Git Bash, where an unquoted backslash is an escape character:
+    ``C:\\Users\\you\\x.exe`` reaches it as ``C:Usersyoux.exe`` and fails with exit
+    127. Forward slashes are accepted by bash, PowerShell, cmd.exe and
+    ``CreateProcess`` alike. Paths containing whitespace or shell metacharacters
+    are double-quoted with POSIX-safe escaping.
+    """
+    s = executable.as_posix()
+    if _SAFE_UNQUOTED_RE.fullmatch(s):
+        return s
+    escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+    return f'"{escaped}"'
+
+
+def is_unquoted_windows_backslash_path(command: str) -> bool:
+    """True if ``command`` starts with an unquoted backslash Windows path."""
+    return bool(_WINDOWS_BACKSLASH_PATH_RE.match(command.strip()))
+
+
+def mangled_by_posix_shell(command: str) -> bool:
+    """True if a POSIX shell (``/bin/sh`` or Git Bash on Windows) cannot run ``command`` as written.
+
+    Detects unquoted backslash Windows paths (``C:\\Users\\you\\...``), unquoted paths
+    with spaces (``C:/Users/you/my tools/x.exe`` or ``/Users/you/my tools/x``),
+    and unquoted shell metacharacters inside the executable path. Properly quoted
+    paths, plain forward-slash paths, POSIX backslash-escaped paths such as
+    ``/home/you/my\\ tools/x``, and commands with arguments are unaffected.
     """
     c = command.strip()
-    if len(c) >= 2 and c[0] == c[-1] and c[0] in "\"'":
-        c = c[1:-1]
-    base = re.split(r"[\\/]", c)[-1]
-    if base.lower().endswith(_WINDOWS_LAUNCHER_SUFFIXES):
-        base = base.rsplit(".", 1)[0]
-    return base.lower() == name.lower() if IS_WINDOWS else base == name
+    if not c:
+        return False
+    if is_unquoted_windows_backslash_path(c):
+        return True
+    if c[0] in ('"', "'"):
+        return False
+    if _looks_like_unquoted_space_path(c):
+        return True
+    exe_token = re.split(r"(?<!\\)\s+", c, maxsplit=1)[0]
+    if _UNQUOTED_POSIX_META_RE.search(exe_token):
+        return True
+    return False
+
+
+def _bash_under(root: Path) -> str | None:
+    for rel in (("bin", "bash.exe"), ("usr", "bin", "bash.exe")):
+        cand = root.joinpath(*rel)
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def git_bash() -> str | None:
+    """Git Bash on Windows, located the way Claude Code locates it for hooks.
+
+    ``CLAUDE_CODE_GIT_BASH_PATH`` wins; otherwise ``bin\\bash.exe`` (or
+    ``usr\\bin\\bash.exe``) of the Git installation providing ``git`` on PATH
+    (including Scoop/Chocolatey shims via ``git --exec-path``), falling back to
+    standard Windows Git install locations. A bare ``bash`` from PATH is not
+    used: on Windows it is often the WSL launcher, a different environment.
+    """
+    override = (os.environ.get("CLAUDE_CODE_GIT_BASH_PATH") or "").strip().strip('"')
+    if override and os.path.isfile(override):
+        return override
+    git = shutil.which("git")
+    if git:
+        exe = Path(git).resolve()
+        # git.exe lives in <Git>\cmd, <Git>\bin or <Git>\mingw64\bin.
+        for root in (exe.parent.parent, exe.parent.parent.parent):
+            found = _bash_under(root)
+            if found:
+                return found
+        # Scoop / Chocolatey shims don't live inside <Git>; ask git itself.
+        try:
+            proc = subprocess.run(
+                [git, "--exec-path"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                p = Path(proc.stdout.strip())
+                for parent in p.parents:
+                    found = _bash_under(parent)
+                    if found:
+                        return found
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    # Standard Git for Windows installation locations.
+    candidates: list[Path] = []
+    for env_var in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env_var)
+        if base:
+            candidates.append(Path(base) / "Git")
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "Programs" / "Git")
+    candidates.append(real_home() / "scoop" / "apps" / "git" / "current")
+    for root in candidates:
+        found = _bash_under(root)
+        if found:
+            return found
+    return None
