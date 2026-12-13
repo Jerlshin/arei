@@ -111,7 +111,7 @@ def skills_status(cfg: Config) -> list[LinkState]:
             continue
         for d in [canonical_dir, *mirrors]:
             dest = d / name
-            if canonical(dest) == canonical(src):
+            if canonical(dest.parent) / dest.name == canonical(src.parent) / src.name:
                 continue
             if dest.is_symlink() and not dest.exists():
                 out.append(LinkState(dest, "broken", f"skill '{name}'"))
