@@ -9,12 +9,15 @@ byte-for-byte.
 Locator segments are dictionary keys, except a segment of the form
 ``@hook:<name>`` which selects the element of a hook-group list whose
 ``hooks[].command`` runs the executable ``<name>`` (see :func:`arei.paths.runs_executable`).
+Users may add handlers of their own to that group: those, and the matcher they
+share, are never changed or removed.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +25,7 @@ import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
 from .errors import ValidationError
+from .fsutil import json_bytes
 from .paths import contract_str, runs_executable
 
 Locator = tuple[str, ...]
@@ -40,6 +44,10 @@ class Adapter:
 
     def parse(self, data: bytes | None, path: Path) -> Any:  # pragma: no cover
         raise NotImplementedError
+
+    def read(self, data: bytes | None, path: Path) -> Any:
+        """The document as plain data, for looking things up. Use ``parse`` to edit it."""
+        return self.plain(self.parse(data, path))
 
     def dump(self, doc: Any) -> bytes:  # pragma: no cover
         raise NotImplementedError
@@ -64,14 +72,40 @@ class Adapter:
 # --------------------------------------------------------------------------- JSON
 
 
-def _hook_index(lst: list, suffix: str) -> int | None:
-    for i, group in enumerate(lst):
-        if not isinstance(group, dict):
-            continue
-        for h in group.get("hooks") or []:
-            if isinstance(h, dict) and runs_executable(str(h.get("command", "")), suffix):
-                return i
-    return None
+def _runs(handler: Any, name: str) -> bool:
+    return isinstance(handler, dict) and runs_executable(str(handler.get("command", "")), name)
+
+
+def _handlers(group: Any) -> list:
+    handlers = group.get("hooks") if isinstance(group, dict) else None
+    return handlers if isinstance(handlers, list) else []
+
+
+def _hook_index(lst: list, name: str) -> int | None:
+    return next((i for i, group in enumerate(lst) if any(_runs(h, name) for h in _handlers(group))), None)
+
+
+def _replace_hook(group: dict, value: dict, name: str) -> dict:
+    """``value`` in place of ``group``, except that a group shared with other handlers
+    only has the handlers that run ``name`` replaced."""
+    if all(_runs(h, name) for h in _handlers(group)):
+        return copy.deepcopy(value)
+    first = next(i for i, h in enumerate(group["hooks"]) if _runs(h, name))
+    handlers = [h for h in group["hooks"] if not _runs(h, name)]
+    handlers[first:first] = copy.deepcopy([h for h in _handlers(value) if _runs(h, name)])
+    return {**group, "hooks": handlers}
+
+
+def remove_hook(groups: list, name: str) -> None:
+    """Remove the handlers that run ``name``, and the groups this leaves empty."""
+    out = []
+    for group in groups:
+        kept = [h for h in _handlers(group) if not _runs(h, name)]
+        if len(kept) == len(_handlers(group)):
+            out.append(group)
+        elif kept:
+            out.append({**group, "hooks": kept})
+    groups[:] = out
 
 
 class JsonAdapter(Adapter):
@@ -91,7 +125,7 @@ class JsonAdapter(Adapter):
         return doc
 
     def dump(self, doc: Any) -> bytes:
-        return (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        return json_bytes(doc, indent=2) + b"\n"
 
     def _walk(self, doc: Any, loc: Locator, create: bool) -> tuple[Any, str | None]:
         """Return (container, final_segment). Container is a dict or list."""
@@ -131,7 +165,7 @@ class JsonAdapter(Adapter):
             if i is None:
                 node.insert(0, copy.deepcopy(value))
             else:
-                node[i] = copy.deepcopy(value)
+                node[i] = _replace_hook(node[i], value, last[6:])
             return
         if not isinstance(node, dict):
             raise ValidationError(f"unexpected native structure at {'.'.join(loc)}")
@@ -143,9 +177,7 @@ class JsonAdapter(Adapter):
             return
         if last.startswith("@hook:"):
             if isinstance(node, list):
-                i = _hook_index(node, last[6:])
-                if i is not None:
-                    del node[i]
+                remove_hook(node, last[6:])
         elif isinstance(node, dict):
             node.pop(last, None)
         self._prune(doc, loc)
@@ -197,6 +229,18 @@ class TomlAdapter(Adapter):
             where = f" at line {line}" if line else ""
             raise ValidationError(f"{contract_str(str(path))}: invalid TOML{where}") from None
         except UnicodeDecodeError:  # pragma: no cover
+            raise ValidationError(f"{contract_str(str(path))}: not valid UTF-8") from None
+
+    def read(self, data: bytes | None, path: Path) -> Any:
+        """``tomllib`` is some twenty times faster than the parser that keeps formatting."""
+        import tomllib
+
+        try:
+            return tomllib.loads("" if data is None else data.decode("utf-8-sig"))
+        except tomllib.TOMLDecodeError as exc:
+            line = re.search(r"at line (\d+)", str(exc))
+            raise ValidationError(f"{contract_str(str(path))}: invalid TOML" + (f" at line {line[1]}" if line else "")) from None
+        except UnicodeDecodeError:
             raise ValidationError(f"{contract_str(str(path))}: not valid UTF-8") from None
 
     def dump(self, doc: Any) -> bytes:

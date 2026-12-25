@@ -237,7 +237,7 @@ def test_profile_change_removes_stale_entries_in_all_worktrees(ready):  # T06, T
         assert set(ready.toml(str((root / ".codex/config.toml").relative_to(ready.home)))["mcp_servers"]) == {"playwright", "huggingface"}
         assert set(json.loads((root / ".agents/mcp_config.json").read_text())["mcpServers"]) == {"playwright", "huggingface"}
     assert "playwright" in ready.json(".claude.json")["projects"][proj.as_posix()]["mcpServers"]
-    ready.add_project(proj, "scholarly-writing")  # replaces the profile list; worktrees: all is kept
+    ready.add_project(proj, "scholarly-writing", replace=True)  # worktrees: all is kept
     assert ready.cli("apply").code == 0
     for root in (proj, ready.home / "proj-wt"):
         assert not (root / ".codex").exists() and not (root / ".agents").exists()
@@ -546,7 +546,7 @@ def test_rollback_restores_a_deleted_file_byte_for_byte(ready):
     original = json.dumps({"mcpServers": {k: dict(reversed(list(v.items()))) for k, v in doc["mcpServers"].items()}}, indent=4).encode()
     f.write_bytes(original)
     assert ready.cli("status").code == 0  # same values: no drift
-    ready.add_project(proj, "scholarly-writing")  # no domain servers left: the file is deleted
+    ready.add_project(proj, "scholarly-writing", replace=True)  # no domain servers left: the file is deleted
     assert ready.cli("apply").code == 0
     assert not f.exists()
     assert ready.cli("rollback").code == 0
@@ -618,3 +618,223 @@ def test_gitlab_profile_is_project_scoped_across_all_clients(ready):
     # Probe recognises client-managed OAuth
     pr = ready.cli("probe", "--server", "gitlab")
     assert pr.code == 0 and "oauth" in pr.out
+
+
+# ----------------------------------------------------------------- shared files and odd input
+
+
+def _guard_groups(sb, rel=".claude/settings.json"):
+    return sb.json(rel)["hooks"]["PreToolUse"]
+
+
+def test_a_hook_the_user_added_to_our_group_survives_uninstall(ready):
+    assert ready.cli("apply").code == 0
+    p = ready.home / ".claude/settings.json"
+    d = json.loads(p.read_text())
+    group = next(g for g in d["hooks"]["PreToolUse"] if "arei-safety-hook" in g["hooks"][0]["command"])
+    group["hooks"].append({"type": "command", "command": "my-own-check"})
+    p.write_text(json.dumps(d))
+    assert ready.cli("status").code == 0  # sharing the group is not drift
+    r = ready.cli("uninstall")
+    assert r.code == 0, r.err
+    commands = [h["command"] for g in _guard_groups(ready) for h in g["hooks"]]
+    assert sorted(commands) == ["my-own-check", "other-hook"]
+
+
+def test_invariant_check_notices_a_lost_user_hook(ready, monkeypatch):
+    """The proof must not treat a shared group as AREI's own, or it could not see this loss."""
+    from arei import adapters
+
+    assert ready.cli("apply").code == 0
+    p = ready.home / ".claude/settings.json"
+    d = json.loads(p.read_text())
+    next(g for g in d["hooks"]["PreToolUse"] if "arei-safety-hook" in g["hooks"][0]["command"])["hooks"].append({"command": "mine"})
+    p.write_text(json.dumps(d))
+    monkeypatch.setattr(adapters.JsonAdapter, "delete", lambda self, doc, loc: doc["hooks"]["PreToolUse"].clear()
+                        if loc[-1].startswith("@hook:") else None)
+    before = p.read_bytes()
+    r = ready.cli("uninstall")
+    assert r.code == 2 and "unmanaged content would change" in r.err
+    assert p.read_bytes() == before
+
+
+def test_rollback_leaves_a_hook_added_later_in_place(ready):
+    from arei.adapters import JsonAdapter
+
+    a, loc = JsonAdapter(), ("hooks", "PreToolUse", "@hook:arei-safety-hook")
+    ours = {"type": "command", "command": "/x/arei-safety-hook"}
+    doc = {"hooks": {"PreToolUse": [{"matcher": "Bash|Read", "hooks": [{"command": "before"}, ours, {"command": "after"}]}]}}
+    a.put(doc, loc, {"matcher": "Bash", "hooks": [{**ours, "timeout": 5}]})
+    assert doc["hooks"]["PreToolUse"] == [
+        {"matcher": "Bash|Read", "hooks": [{"command": "before"}, {**ours, "timeout": 5}, {"command": "after"}]}]
+
+
+def test_half_an_emoji_in_a_client_file_is_carried_through(ready):
+    """Clients cut strings mid-character; JSON can hold the lone surrogate, UTF-8 cannot."""
+    p = ready.home / ".claude.json"
+    text = p.read_text().replace('"numStartups": 3', '"numStartups": 3, "lastPrompt": "cut \\ud83d"')
+    p.write_text(text)
+    r = ready.cli("apply")
+    assert r.code == 0, r.err
+    assert '"cut \\ud83d"' in p.read_text(encoding="utf-8")
+    assert json.loads(p.read_text())["lastPrompt"] == "cut \ud83d"
+    assert ready.cli("rollback").code == 0
+
+
+@requires_git
+def test_removing_a_project_can_be_rolled_back(ready):
+    proj = ready.repo("proj")
+    ready.add_project(proj, "web-qa")
+    assert ready.cli("apply").code == 0
+    before = digest_tree(proj)
+    assert ready.cli("project", "remove", "proj").code == 0
+    assert ready.cli("apply").code == 0
+    assert not (proj / ".codex").exists()
+    r = ready.cli("rollback")
+    assert r.code == 0, r.err
+    assert digest_tree(proj) == before
+
+
+def test_rollback_does_not_recreate_a_deleted_project_folder(ready):
+    import shutil
+
+    proj = ready.home / "proj"
+    proj.mkdir()
+    ready.add_project(proj, "web-qa")
+    assert ready.cli("apply").code == 0
+    assert ready.cli("project", "remove", "proj").code == 0
+    assert ready.cli("apply").code == 0
+    shutil.rmtree(proj)
+    r = ready.cli("rollback")
+    assert r.code == 0 and "no longer exists" in r.out, r.err
+    assert not proj.exists()
+
+
+def test_a_tampered_ledger_cannot_authorise_other_files(ready):
+    assert ready.cli("apply").code == 0
+    sid = json.loads((ready.arei / "state/receipt.json").read_text())["snapshot"]
+    d = ready.arei / "state/snapshots" / sid
+    for target in (".ssh/authorized_keys", ".zshrc", "proj/config.toml", ".codex/hooks/run.sh"):
+        m = json.loads((d / "manifest.json").read_text())
+        m["files"][0]["path"] = str(ready.home / target)
+        m["ledger"][str(ready.home / target)] = {"adapter": "json", "entries": {}, "scope": "workspace"}
+        (d / "manifest.json").write_text(json.dumps(m))
+        r = ready.cli("rollback", sid, "--exact", "--force")
+        assert r.code == 2 and "not an AREI target" in r.err, target
+
+
+def test_apply_links_the_shared_rules(ready):
+    dest = ready.home / ".claude/CLAUDE.md"
+    write(ready.home / ".codex/AGENTS.md", "my own rules\n")
+    r = ready.cli("plan")
+    assert r.code == 0 and "shared rules" in r.out and not dest.exists()
+    assert ready.cli("status").code == 8
+    assert ready.cli("apply").code == 0
+    assert "Agent rules" in dest.read_text(encoding="utf-8")
+    assert (ready.home / ".codex/AGENTS.md").read_text() == "my own rules\n"
+    assert ready.cli("status").code == 0
+    assert "No changes" in ready.cli("apply").out
+
+
+def test_a_plan_reads_each_repository_index_once(ready, monkeypatch):
+    if not shutil_which_git():
+        pytest.skip("git not installed")
+    from arei import gitutil
+
+    for n in range(3):
+        ready.add_project(ready.repo(f"p{n}"), "web-qa", "research-ml")
+    calls = []
+    real = gitutil._git
+    monkeypatch.setattr(gitutil, "_git", lambda args, cwd: calls.append((args[0], cwd)) or real(args, cwd))
+    assert ready.cli("plan").code == 0
+    listed = [cwd for cmd, cwd in calls if cmd == "ls-files"]
+    assert len(listed) == len(set(listed)) == 3
+
+
+def shutil_which_git():
+    from conftest import has_git
+
+    return has_git()
+
+
+@requires_git
+def test_tracked_lookup_covers_files_and_folders(ready):
+    from arei.gitutil import is_tracked
+
+    repo = ready.repo("proj")
+    write(repo / ".claude/skills/team/SKILL.md", "x")
+    write(repo / "docs/a.md", "x")
+    git(repo, "add", ".claude", "docs")
+    write(repo / ".claude/skills/mine/SKILL.md", "x")
+    assert is_tracked(repo, ".claude/skills/team") and is_tracked(repo, ".claude/skills/team/SKILL.md") and is_tracked(repo, "docs/a.md")
+    assert not is_tracked(repo, ".claude/skills/mine") and not is_tracked(repo, ".claude/skills/tea") and not is_tracked(repo, "docs/b.md")
+
+
+# ----------------------------------------------------------------- project registration
+
+
+def _profiles(sb, pid="proj"):
+    import yaml
+
+    doc = yaml.safe_load((sb.arei / "projects.yaml").read_text(encoding="utf-8"))
+    return next((p["profiles"] for p in doc["projects"] if p["id"] == pid), None)
+
+
+def test_project_add_keeps_the_profiles_already_attached(ready):
+    proj = ready.home / "proj"
+    proj.mkdir()
+    ready.add_project(proj, "web-qa")
+    r = ready.cli("project", "add", str(proj), "--profile", "research-ml")
+    assert r.code == 0 and "web-qa, research-ml" in r.out
+    assert _profiles(ready) == ["web-qa", "research-ml"]
+    ready.add_project(proj, "gitlab", replace=True)
+    assert _profiles(ready) == ["gitlab"]
+
+
+def test_project_remove_can_detach_one_profile_or_take_a_path(ready):
+    proj = ready.home / "proj"
+    proj.mkdir()
+    ready.add_project(proj, "web-qa", "research-ml")
+    assert ready.cli("project", "remove", "proj", "--profile", "web-qa").code == 0
+    assert _profiles(ready) == ["research-ml"]
+    r = ready.cli("project", "remove", "proj", "--profile", "web-qa")
+    assert r.code == 2 and "does not use" in r.err
+    assert ready.cli("project", "remove", str(proj)).code == 0
+    assert _profiles(ready) is None
+    assert ready.cli("project", "remove", "proj").code == 2
+
+
+def test_project_commands_keep_comments_in_projects_yaml(ready):
+    text = """# my projects
+schema_version: 3
+
+projects:   # by hand
+  # the paper
+  - id: paper          # do not rename
+    path: ${HOME}/paper
+    profiles: [research-ml]   # telemetry
+
+  - id: site
+    path: ${HOME}/site
+    profiles:
+      - web-qa  # screenshots
+# end
+"""
+    for name in ("paper", "site", "new"):
+        (ready.home / name).mkdir()
+    write(ready.arei / "projects.yaml", text)
+    ready.add_project(ready.home / "paper", "gitlab")
+    ready.add_project(ready.home / "new", "web-qa")
+    assert ready.cli("project", "remove", "site").code == 0
+    out = (ready.arei / "projects.yaml").read_text(encoding="utf-8")
+    assert "    profiles: [research-ml, gitlab]   # telemetry\n" in out
+    for kept in ("# my projects\n", "projects:   # by hand\n", "  # the paper\n", "# do not rename\n", "# end\n"):
+        assert kept in out
+    assert "site" not in out and _profiles(ready, "new") == ["web-qa"]
+
+
+def test_blocks_that_the_global_profile_defeats_are_reported(ready):
+    ready.edit_yaml("policies/trust-zones.yaml", lambda d: d["zones"].update(
+        employer={"classification": "guarded", "paths": ["${HOME}/Work"], "blocked_mcps": ["exa"]}))
+    r = ready.cli("validate")
+    assert r.code == 0 and "the block has no effect" in r.out

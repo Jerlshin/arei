@@ -76,6 +76,30 @@ def rules_status(cfg: Config) -> list[LinkState]:
     return out
 
 
+def rules_pending(cfg: Config) -> list[Path]:
+    """Places `arei apply` links the rules file into. Anything already there, a
+    dangling link included, is left to an explicit `arei rules link`."""
+    if not rules_source(cfg).is_file():
+        return []
+    return [s.dest for s in rules_status(cfg) if s.state in ("missing", "stale-copy")]
+
+
+def _link_rules(src: Path, dest: Path) -> None:
+    if IS_WINDOWS:
+        if dest.is_symlink():
+            dest.unlink()
+        atomic_write(dest, (COPY_MARKER + src.read_text(encoding="utf-8")).encode("utf-8"), mode=0o644)
+    else:
+        atomic_symlink(str(src), dest)
+
+
+def link_pending_rules(cfg: Config) -> int:
+    pending = rules_pending(cfg)
+    for dest in pending:
+        _link_rules(rules_source(cfg), dest)
+    return len(pending)
+
+
 def rules_link(cfg: Config, *, dry_run: bool = False) -> list[LinkState]:
     src = rules_source(cfg)
     if not src.exists():
@@ -84,12 +108,7 @@ def rules_link(cfg: Config, *, dry_run: bool = False) -> list[LinkState]:
     for st in rules_status(cfg):
         if st.state in ("missing", "broken", "stale-copy"):
             if not dry_run:
-                if IS_WINDOWS:
-                    if st.dest.is_symlink():
-                        st.dest.unlink()
-                    atomic_write(st.dest, (COPY_MARKER + src.read_text(encoding="utf-8")).encode("utf-8"), mode=0o644)
-                else:
-                    atomic_symlink(str(src), st.dest)
+                _link_rules(src, st.dest)
             results.append(LinkState(st.dest, "linked" if not dry_run else "would-link"))
         else:
             results.append(st)

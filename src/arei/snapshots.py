@@ -26,7 +26,7 @@ from pathlib import Path
 
 from . import STATE_SCHEMA_VERSION, __version__
 from .errors import DependencyError, ValidationError
-from .fsutil import atomic_write, read_bytes_or_none, secure_mkdir, sha256_bytes, unique_id
+from .fsutil import atomic_write, json_bytes, read_bytes_or_none, secure_mkdir, sha256_bytes, unique_id
 from .paths import IS_WINDOWS, find_executable
 from .state import now_iso
 
@@ -113,7 +113,11 @@ class Crypto:
 
 
 class SnapshotWriter:
-    """Create a snapshot directory and capture pre-images incrementally."""
+    """Create a snapshot directory and capture pre-images.
+
+    :meth:`capture` stores a payload; the snapshot can only be restored from once
+    :meth:`flush` has written the manifest that lists it. Call it before changing
+    any captured file."""
 
     def __init__(self, snapshots_dir: Path, crypto: Crypto, operation: str, ledger: dict, txid: str):
         self.crypto = crypto
@@ -150,10 +154,9 @@ class SnapshotWriter:
         sf = SnapFile(str(path), data is not None, is_link, str(real), mode, sha256_bytes(data) if data is not None else None, payload, self._seq)
         self._seq += 1
         self.snap.files.append(sf)
-        self._flush()
         return sf
 
-    def _flush(self) -> None:
+    def flush(self) -> None:
         manifest = {
             "schema_version": STATE_SCHEMA_VERSION,
             "arei_version": __version__,
@@ -167,9 +170,8 @@ class SnapshotWriter:
             "meta": self.snap.meta,
             "written": self.snap.written,
         }
-        blob = json.dumps(manifest, indent=1, ensure_ascii=False).encode("utf-8")
         name = "manifest.json.age" if self.crypto.encryption == "age" else "manifest.json"
-        atomic_write(self.dir / name, self.crypto.encrypt(blob), mode=0o600)
+        atomic_write(self.dir / name, self.crypto.encrypt(json_bytes(manifest, indent=1)), mode=0o600)
         # A cleartext marker carries no paths: it lets listing work without decrypting.
         atomic_write(self.dir / "SNAPSHOT",
                      f"arei-snapshot v{STATE_SCHEMA_VERSION} {self.crypto.encryption} {self.snap.operation}\n".encode(), mode=0o600)
@@ -178,7 +180,7 @@ class SnapshotWriter:
         """Record what the transaction wrote (and what it undid) once all writes succeeded."""
         self.snap.written = dict(written)
         self.snap.meta.update(meta or {})
-        self._flush()
+        self.flush()
 
 
 def list_snapshots(snapshots_dir: Path) -> list[tuple[str, bool]]:
@@ -248,7 +250,7 @@ def annotate(snap: Snapshot, crypto: Crypto, meta: dict) -> None:
     m = json.loads(crypto.decrypt((snap.dir / name).read_bytes()))
     m.setdefault("meta", {}).update(meta)
     snap.meta.update(meta)
-    atomic_write(snap.dir / name, crypto.encrypt(json.dumps(m, indent=1, ensure_ascii=False).encode("utf-8")), mode=0o600)
+    atomic_write(snap.dir / name, crypto.encrypt(json_bytes(m, indent=1)), mode=0o600)
 
 
 def marker_operation(snapshots_dir: Path, snap_id: str) -> str | None:

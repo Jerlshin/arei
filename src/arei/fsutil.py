@@ -21,12 +21,14 @@ from __future__ import annotations
 import datetime as dt
 import errno
 import hashlib
+import json
 import os
 import secrets
 import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .errors import ConflictError
 from .paths import IS_WINDOWS
@@ -34,6 +36,12 @@ from .paths import IS_WINDOWS
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def json_bytes(obj: Any, *, indent: int | None = None) -> bytes:
+    """``obj`` as UTF-8 JSON. Clients can store half of a surrogate pair (a truncated
+    emoji, say), which UTF-8 cannot encode; it is written as the escape it was read from."""
+    return json.dumps(obj, indent=indent, ensure_ascii=False).encode("utf-8", "backslashreplace")
 
 
 def unique_id(prefix: str = "") -> str:

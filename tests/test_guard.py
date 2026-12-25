@@ -10,7 +10,7 @@ import random
 import time
 
 import pytest
-from conftest import IS_WINDOWS, posix_only
+from conftest import IS_WINDOWS, posix_only, write
 
 from arei import safety_hook as sh
 from arei.shellparse import parse
@@ -209,6 +209,66 @@ def test_codex_argv_and_workdir_and_antigravity_cwd(world):
     assert _hook(world, {"tool_name": "shell", "tool_input": {"command": ["echo", "rm -rf ~"]}}) is None
     assert _hook(world, {"tool_name": "Bash", "tool_input": {"command": "gpu-run x", "workdir": work}, "cwd": str(world.home)})
     assert _hook(world, {"toolCall": {"name": "run_command", "args": {"CommandLine": "gpu-run x", "Cwd": work}}})
+
+
+@pytest.fixture
+def second_home(world):
+    """A second account's home whose folders link to the first one's."""
+    other = world.home / "other"
+    other.mkdir()
+    for name in (".ssh", "code"):
+        (world.home / name).mkdir(exist_ok=True)
+        try:
+            (other / name).symlink_to(world.home / name, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks unavailable")
+    write(world.home / ".ssh/id_ed25519", "synthetic\n")
+    write(world.home / ".ssh/id_ed25519.pub", "synthetic\n")
+    return world
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat ~/other/.ssh/id_ed25519", "cat ~/other/.ssh/id_*", "cp -r ~/other/.ssh /tmp/x", "cd ~/other && cat .ssh/id_ed25519",
+    "rm -rf ~/other/.ssh/*", "rm -rf ~/other/.ssh/", "cd ~/other/.ssh && rm -rf *", "cd ~/other/.ssh && rm -rf .",
+    "find ~/other/.ssh/ -delete",
+])
+def test_links_to_protected_places_are_followed(second_home, cmd):
+    assert verdict(second_home, cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat ~/other/.ssh/id_ed25519.pub", "rm -rf ~/other/.ssh", "rm ~/other/.ssh/known_hosts", "rm -rf ~/other/code/x/build",
+])
+def test_removing_a_link_or_reading_public_files_is_fine(second_home, cmd):
+    assert verdict(second_home, cmd) is None, cmd
+
+
+def test_file_tools_follow_links_too(second_home):
+    payload = {"tool_name": "Read", "cwd": str(second_home.home)}
+    assert _hook(second_home, {**payload, "tool_input": {"file_path": str(second_home.home / "other/.ssh/id_ed25519")}})
+    assert _hook(second_home, {**payload, "tool_input": {"file_path": str(second_home.home / "other/.ssh/id_ed25519.pub")}}) is None
+
+
+def test_zone_blocks_apply_through_a_link(world):
+    work = world.home / "work"
+    work.mkdir(exist_ok=True)
+    world.edit_yaml("policies/trust-zones.yaml", lambda d: d["zones"].update(
+        employer={"classification": "guarded", "paths": ["${HOME}/work"], "blocked_commands": ["gpu-run"]}))
+    try:
+        (world.home / "alias").symlink_to(work, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    assert verdict(world, "cd ~/alias && gpu-run train.py")
+    assert verdict(world, "cd ~/code && gpu-run train.py") is None
+
+
+def test_template_policy_protects_every_known_credential_file(world):
+    from arei.doctor import CREDENTIAL_FILES
+
+    rules, _ = sh.load_policy(world.arei)
+    for pattern in CREDENTIAL_FILES:
+        path = str(world.home) + pattern[1:].replace("*", "x")
+        assert sh.decide_file("Read", {"file_path": path}, "", rules), pattern
 
 
 def test_monitor_commands_are_checked_when_a_matcher_names_monitor(world):

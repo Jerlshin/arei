@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, scoped_skills
-from .adapters import Locator, adapter_for, loc_from_key, loc_key
+from .adapters import Locator, adapter_for, loc_from_key, loc_key, remove_hook
 from .config import Config
 from .desired import (
     AGY_HOOK_KEY,
@@ -49,6 +49,7 @@ from .fsutil import (
     sha256_bytes,
     unique_id,
 )
+from .linkage import link_pending_rules, rules_pending
 from .paths import canonical, contract_str, is_within, mangled_by_posix_shell, path_key, runs_executable
 from .secrets import Vault, redact
 from .snapshots import Crypto, Snapshot, SnapshotWriter, annotate, list_snapshots, load, prune, read_payload
@@ -245,9 +246,7 @@ def _strip(doc: Any, loc: Locator) -> None:
         last = loc[-1]
         if last.startswith("@hook:"):
             if isinstance(node, list):
-                suffix = last[6:]
-                node[:] = [g for g in node if not (isinstance(g, dict) and any(
-                    isinstance(h, dict) and runs_executable(str(h.get("command", "")), suffix) for h in g.get("hooks") or []))]
+                remove_hook(node, last[6:])  # other handlers in the same group must survive
         elif isinstance(node, dict):
             node.pop(last, None)
     for parent, seg in reversed(chain):
@@ -269,8 +268,16 @@ def _is_empty(adapter_kind: str, plain: Any) -> bool:
 def plan_file(ft: FileTarget, record: dict | None, current: bytes | None, *, adopt: str, frozen: set[str],
               secrets: dict[str, str]) -> FilePlan:
     adapter = adapter_for(ft.adapter)
-    doc = adapter.parse(current, ft.path)
-    before_plain = copy.deepcopy(adapter.plain(doc))
+    before = adapter.read(current, ft.path)
+    doc: Any = None
+
+    def editable() -> Any:
+        """The formatting-preserving form. Most plans change nothing and never need it."""
+        nonlocal doc
+        if doc is None:
+            doc = adapter.parse(current, ft.path)
+        return doc
+
     owned: dict[str, dict] = dict((record or {}).get("entries") or {})
     created = bool((record or {}).get("created", current is None))
     changes: list[EntryChange] = []
@@ -283,21 +290,21 @@ def plan_file(ft: FileTarget, record: dict | None, current: bytes | None, *, ado
         loc = loc_from_key(key)
         want = desired.get(key)
         rec = owned.get(key)
-        cur = adapter.get(doc, loc)
+        cur = adapter.get(before, loc)
         label = want.label if want else (rec or {}).get("label") or "/".join(loc)
         if want is None:
             if rec and rec.get("project") in frozen:
                 new_entries[key] = rec
                 continue
             if cur is not None:
-                adapter.delete(doc, loc)
+                adapter.delete(editable(), loc)
                 touched.append(loc)
                 changes.append(EntryChange("remove", loc, label))
             continue
         touched.append(loc)
         if want.policy == "ensure-present":
             if cur is None:
-                adapter.put(doc, loc, want.value)
+                adapter.put(editable(), loc, want.value)
                 changes.append(EntryChange("recreate" if rec else "create", loc, label))
             else:
                 fields, details = [], []
@@ -310,12 +317,12 @@ def plan_file(ft: FileTarget, record: dict | None, current: bytes | None, *, ado
                     fields.append("matcher")
                     details.append(fix[1])
                 if fields:
-                    adapter.put(doc, loc, cur)
+                    adapter.put(editable(), loc, cur)
                     changes.append(EntryChange("update", loc, label, fields, details))
             new_entries[key] = {**_record(want.value, "ensure-present", want.project), "label": label}
             continue
         if cur is None:
-            adapter.put(doc, loc, want.value)
+            adapter.put(editable(), loc, want.value)
             changes.append(EntryChange("recreate" if rec else "create", loc, label, _diff_fields({}, want.value)))
             new_entries[key] = {**_record(want.value, "merge", want.project), "label": label}
             continue
@@ -334,25 +341,18 @@ def plan_file(ft: FileTarget, record: dict | None, current: bytes | None, *, ado
             drift = isinstance(cur, dict) and rec.get("keys") is not None and entry_digest(cur, rec.get("keys")) != rec.get("digest")
         merged = _merge(cur, want.value, prev)
         if merged != cur:
-            adapter.put(doc, loc, merged)
+            adapter.put(editable(), loc, merged)
             changes.append(EntryChange("update", loc, label, _diff_fields(cur, merged), _details(cur, merged, secrets), drift))
         elif rec is None:
             changes.append(EntryChange("adopt", loc, label))
         new_entries[key] = {**_record(want.value, "merge", want.project), "label": label}
 
-    material = [c for c in changes if c.kind != "adopt"]
-    if not material:
-        after = current
-    else:
-        after_plain = adapter.plain(doc)
-        if ft.delete_if_empty and created and _is_empty(ft.adapter, after_plain):
-            after = None
-        else:
-            after = adapter.dump(doc)
-    if current is None and not new_entries and after is not None and _is_empty(ft.adapter, adapter.plain(doc)):
-        after = None
+    after = current
+    if doc is not None:
+        disposable = (ft.delete_if_empty and created) or (current is None and not new_entries)
+        after = None if disposable and _is_empty(ft.adapter, adapter.plain(doc)) else adapter.dump(doc)
     if after is not None and after != current:
-        _verify_invariant(ft, adapter, before_plain, current, after, touched)
+        _verify_invariant(ft, adapter, before, after, touched)
     rec_out = None
     if new_entries or (after is not None and record):
         rec_out = {"adapter": ft.adapter, "client": ft.client, "scope": ft.scope, "label": ft.label,
@@ -362,15 +362,12 @@ def plan_file(ft: FileTarget, record: dict | None, current: bytes | None, *, ado
     return FilePlan(ft, current, after, changes, conflicts, rec_out)
 
 
-def _verify_invariant(ft: FileTarget, adapter, before_plain: Any, current: bytes | None, after: bytes,
-                      touched: list[Locator]) -> None:
+def _verify_invariant(ft: FileTarget, adapter, before: Any, after: bytes, touched: list[Locator]) -> None:
+    """Compare what was read (consumed here) with what would be written, managed entries aside."""
     # Both sides go through the same strict parser: the editing parser and the validating
     # parser may legitimately disagree on representation (tomlkit keeps CRLF inside
     # multi-line strings, tomllib normalises it), which is not a change.
-    after_plain = adapter.validate_bytes(after, ft.path)
-    if current is not None:
-        before_plain = adapter.validate_bytes(current, ft.path)
-    a, b = copy.deepcopy(before_plain), copy.deepcopy(after_plain)
+    a, b = before, adapter.validate_bytes(after, ft.path)
     if ft.adapter == "text-block":
         from .adapters import TextBlockAdapter
 
@@ -460,6 +457,7 @@ def _write_one(fp: FilePlan, sw: SnapshotWriter, ledger_before: Ledger, frozen: 
                                     "run `arei recover` to restore the files already written") from None
             cur = read_bytes_or_none(fp.target.path)
             sw.capture(fp.target.path, cur, read=False)
+            sw.flush()
             fp = plan_file(fp.target, ledger_before.file(fp.target.path), cur, adopt=adopt, frozen=frozen, secrets=secrets)
             if fp.conflicts:
                 raise ConflictError(f"{contract_str(str(fp.target.path))} changed during apply and now conflicts") from None
@@ -488,6 +486,7 @@ def execute(cfg: Config, st: StateDir, plan: Plan, operation: str, *, secrets: d
     sw = SnapshotWriter(st.snapshots_dir, crypto, operation, ledger_before.files, txid)
     for fp in to_write:
         sw.capture(fp.target.path, fp.before, read=False)
+    sw.flush()
     journal = {
         "schema_version": 1, "txid": txid, "operation": operation, "snapshot": sw.id, "started": now_iso(),
         "arei_version": __version__,
@@ -541,13 +540,14 @@ def _apply_locked(cfg: Config, st: StateDir, *, dry_run: bool, adopt: str, verbo
     ledger = st.load_ledger()
     plan = make_plan(cfg, desired, ledger, secrets, adopt=adopt)
     links = scoped_skills.plan_links(cfg, desired.skill_links, desired.frozen_projects)
+    rules = rules_pending(cfg)
     _report_desired(desired, out)
-    for line in [*describe(plan, verbose=verbose), *scoped_skills.describe(links)]:
+    for line in [*describe(plan, verbose=verbose), *scoped_skills.describe(links), *describe_rules(rules)]:
         out(line)
     if plan.conflicts:
         raise ConflictError(f"{len(plan.conflicts)} conflicting entr{'y' if len(plan.conflicts) == 1 else 'ies'}; nothing written",
                             hint="inspect the entries, then rerun with --adopt preserve (keep their extra fields) or --adopt wholesale")
-    if not plan.writes and not links.writes:
+    if not plan.writes and not links.writes and not rules:
         if not dry_run:
             if plan.ledger.files != ledger.files:
                 st.save_ledger(plan.ledger)
@@ -555,7 +555,7 @@ def _apply_locked(cfg: Config, st: StateDir, *, dry_run: bool, adopt: str, verbo
         out("No changes.")
         return 0
     if dry_run:
-        out(f"Dry run: {len(plan.writes)} file(s) and {len(links.writes)} skill link(s) would change; nothing written.")
+        out(f"Dry run: {len(plan.writes)} file(s) and {len(links.writes) + len(rules)} link(s) would change; nothing written.")
         return 0
     if plan.writes:
         res = execute(cfg, st, plan, operation, secrets=secrets, adopt=adopt, receipt_extra=_receipt_summary(desired))
@@ -563,7 +563,13 @@ def _apply_locked(cfg: Config, st: StateDir, *, dry_run: bool, adopt: str, verbo
     done = scoped_skills.apply_links(cfg, links, out)
     if links.writes:
         out(f"Updated {done} skill link(s).")
+    if rules:
+        out(f"Linked the shared rules into {link_pending_rules(cfg)} client(s).")
     return 0
+
+
+def describe_rules(pending: list[Path]) -> list[str]:
+    return ["shared rules", *(f"    + {contract_str(str(p))}" for p in pending)] if pending else []
 
 
 def _receipt_summary(desired: DesiredState) -> dict:
@@ -607,8 +613,15 @@ def authorised_paths(cfg: Config, ledger: Ledger) -> tuple[set[Path], list[Path]
     return exact, roots
 
 
+# Files AREI writes inside a project: (parent folder, name).
+_PROJECT_FILES = {(".codex", "config.toml"), (".agents", "mcp_config.json"), ("info", "exclude")}
+
+
 def _check_authorised(snap: Snapshot, exact: set[Path], roots: list[Path], config_root: Path | None = None) -> None:
     state = canonical(config_root / "state") if config_root else None
+    # Removing a project takes its files out of the current ledger; undoing that restores
+    # them. The snapshot's own ledger names them, and cannot name any other kind of file.
+    exact = exact | {c for p in snap.ledger if ((c := canonical(p)).parent.name, c.name) in _PROJECT_FILES}
     for sf in snap.latest().values():
         c = canonical(sf.path)
         if c in exact:
@@ -683,6 +696,9 @@ def rollback(cfg: Config, snap_id: str | None = None, *, exact: bool = False, dr
             current = read_bytes_or_none(path)
             rec_now = ledger_now.file(path)
             rec_then = Ledger(snap.ledger).file(path) if snap.ledger else None
+            if current is None and (rec_then or {}).get("scope") in ("workspace", "repo-meta") and not path.parent.parent.is_dir():
+                out(f"  skipped {contract_str(path_str)}: its project folder no longer exists")
+                continue
             kind = (rec_now or rec_then or {}).get("adapter") or ("toml" if path.suffix == ".toml" else "json")
             label = (rec_now or rec_then or {}).get("label") or contract_str(path_str)
             scope = (rec_now or rec_then or {}).get("scope", "?")
@@ -818,7 +834,7 @@ def recover(cfg: Config, *, forward: bool = False, lock_timeout: float = 10.0, o
             annotate(snap, crypto, {"recovered": "forward"})
             st.clear_journal()
             out("Journal cleared; re-running apply to finish the generation.")
-            return _apply_unlocked(cfg, st, out)
+            return _apply_locked(cfg, st, dry_run=False, adopt="none", verbose=False, out=out, operation="recover-forward")
         conflicts = []
         for f, state in report:
             if state != "written":
@@ -844,20 +860,3 @@ def recover(cfg: Config, *, forward: bool = False, lock_timeout: float = 10.0, o
             out(f"  NOT RESTORED (modified after the interruption): {contract_str(c)}")
         out("Recovered: files written by the interrupted transaction were restored to their previous content.")
         return 4 if conflicts else 0
-
-
-def _apply_unlocked(cfg: Config, st: StateDir, out) -> int:
-    secrets = load_secrets(cfg)
-    desired = build(cfg, secrets)
-    plan = make_plan(cfg, desired, st.load_ledger(), secrets, adopt="none")
-    for line in describe(plan):
-        out(line)
-    if plan.conflicts:
-        raise ConflictError("conflicting entries; nothing written")
-    if plan.writes:
-        res = execute(cfg, st, plan, "recover-forward", secrets=secrets, receipt_extra=_receipt_summary(desired))
-        out(f"Applied {res['written']} file change(s). Snapshot: {res['snapshot']}")
-    else:
-        out("No changes.")
-    scoped_skills.apply_links(cfg, scoped_skills.plan_links(cfg, desired.skill_links, desired.frozen_projects), out)
-    return 0

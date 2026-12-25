@@ -128,8 +128,9 @@ class Sandbox:
         fn(doc)
         p.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
 
-    def add_project(self, path: Path, *profiles: str, pid: str | None = None) -> None:
+    def add_project(self, path: Path, *profiles: str, pid: str | None = None, replace: bool = False) -> None:
         args = ["project", "add", str(path)] + [x for p in profiles for x in ("--profile", p)] + (["--id", pid] if pid else [])
+        args += ["--replace"] if replace else []
         r = self.cli(*args)
         assert r.code == 0, r.err
 

@@ -15,7 +15,7 @@ from typing import Any
 
 from . import STATE_SCHEMA_VERSION, __version__
 from .errors import RecoveryRequired, ValidationError
-from .fsutil import atomic_write, secure_mkdir
+from .fsutil import atomic_write, json_bytes, secure_mkdir
 from .paths import IS_WINDOWS, path_key
 
 
@@ -30,7 +30,7 @@ def canonical_json(obj: Any) -> str:
 def entry_digest(value: Any, keys: list[str] | None = None) -> str:
     if isinstance(value, dict) and keys is not None:
         value = {k: value.get(k) for k in keys}
-    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+    return hashlib.sha256(canonical_json(value).encode("utf-8", "backslashreplace")).hexdigest()
 
 
 class StateDir:
@@ -85,7 +85,7 @@ class StateDir:
 
     def _write(self, path: Path, data: dict) -> None:
         self.ensure()
-        atomic_write(path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"), mode=0o600)
+        atomic_write(path, json_bytes(data, indent=2) + b"\n", mode=0o600)
 
     # ledger -------------------------------------------------------------
     def load_ledger(self) -> Ledger:

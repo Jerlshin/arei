@@ -357,6 +357,13 @@ def load_config(root: Path | None = None) -> Config:
             if m not in servers:
                 problems.append(f"profiles/{prof.name}.yaml: references unknown MCP '{m}'")
 
+    # Per-folder blocks only govern what projects add; the global profile reaches every folder.
+    baseline = profiles.get(manifest.get("global_profile"))
+    for z in zones.values():
+        for m in sorted(z.blocked_mcps & set(baseline.mcps if baseline else ())):
+            warnings.append(f"zone '{z.name}' blocks MCP '{m}', but the global profile '{baseline.name}' configures it for every "
+                            f"folder, so the block has no effect; move '{m}' to a project profile")
+
     # Servers: template variables and adapter references
     claude_names = {p["name"] for p in ((manifest.get("targets") or {}).get("claude_code") or {}).get("profiles") or []}
     for sname, spec in servers.items():

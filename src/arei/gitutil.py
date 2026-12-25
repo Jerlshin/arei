@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -64,9 +66,34 @@ def repo_info(path: Path) -> RepoInfo | None:
     return RepoInfo(top, common, main, existing)
 
 
+_CLIENT_FOLDERS = (".agents", ".claude", ".codex")
+
+
+@lru_cache(maxsize=256)
+def _tracked_files(root: Path, folders: tuple[str, ...]) -> frozenset[str]:
+    out = _git(["ls-files", "-z", "--", *folders], root)
+    return frozenset(out.split("\0")) if out else frozenset()
+
+
 def is_tracked(root: Path, rel: str) -> bool:
-    out = _git(["ls-files", "--error-unmatch", "--", rel], root)
-    return out is not None
+    """True if Git tracks ``rel`` or anything below it. ``rel`` is relative to ``root``.
+    The client folders of a root are listed once, not once per file asked about."""
+    top = rel.split("/", 1)[0]
+    files = _tracked_files(root, _CLIENT_FOLDERS if top in _CLIENT_FOLDERS else (top,))
+    return rel in files or any(f.startswith(rel + "/") for f in files)
+
+
+def prefetch(paths: Iterable[Path]) -> None:
+    """Fill the caches above for several repositories at once instead of one after another."""
+
+    def fetch(path: Path) -> None:
+        if repo_info(path):
+            _tracked_files(path, _CLIENT_FOLDERS)
+
+    paths = list(paths)
+    if len(paths) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(paths))) as pool:
+            list(pool.map(fetch, paths))
 
 
 def is_ignored(root: Path, rel: str) -> bool:
@@ -84,3 +111,4 @@ def is_ignored(root: Path, rel: str) -> bool:
 
 def clear_cache() -> None:
     repo_info.cache_clear()
+    _tracked_files.cache_clear()

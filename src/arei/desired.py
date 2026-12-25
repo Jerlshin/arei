@@ -14,7 +14,7 @@ from typing import Any
 from . import scoped_skills
 from .adapters import Locator
 from .config import Config, ProjectIntent
-from .gitutil import RepoInfo, is_tracked, repo_info
+from .gitutil import RepoInfo, is_tracked, prefetch, repo_info
 from .paths import IS_WINDOWS, canonical, contract_str, find_executable, hook_command, is_within, real_home
 from .render import render
 
@@ -257,6 +257,7 @@ def build(cfg: Config, secrets: dict[str, str], *, include_hooks: bool = True) -
     skill_links: dict[Path, scoped_skills.Link] = {}
     global_codex = canonical(cx.config) if cx else None
     global_agy = canonical(ag.config) if ag else None
+    prefetch(p.path for p in cfg.projects)
     for p in cfg.projects:
         zone = cfg.zone_for(p.path)
         if not p.path.is_dir():
@@ -365,11 +366,8 @@ def build(cfg: Config, secrets: dict[str, str], *, include_hooks: bool = True) -
                     link = root.joinpath(*parts, name)
                     skill_links[link] = scoped_skills.Link(str(source), name, p.id)
                     info = repo_info(root) if repo else None
-                    if info and is_within(root, info.toplevel):
-                        top = info.toplevel
-                        rel = "/".join((*root.relative_to(top).parts, *parts, name))
-                        if not is_tracked(top, rel):
-                            excluded.append("/" + rel)
+                    if info and is_within(root, info.toplevel) and not is_tracked(root, "/".join((*parts, name))):
+                        excluded.append("/" + "/".join((*root.relative_to(info.toplevel).parts, *parts, name)))
         if repo and excluded:
             ex = repo.common_dir / "info" / "exclude"
             ft = target(ex, adapter="text-block", client="git", scope="repo-meta", label=f"git exclude @ {p.id}",

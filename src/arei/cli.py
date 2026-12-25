@@ -113,7 +113,8 @@ def cmd_plan(args) -> int:
 def cmd_status(args) -> int:
     from . import scoped_skills
     from .desired import build
-    from .engine import describe, load_secrets, make_plan
+    from .engine import describe, describe_rules, load_secrets, make_plan
+    from .linkage import rules_pending
     from .state import StateDir
 
     cfg = _cfg(args)
@@ -128,13 +129,14 @@ def cmd_status(args) -> int:
     desired = build(cfg, secrets)
     plan = make_plan(cfg, desired, st.load_ledger(), secrets)
     links = scoped_skills.plan_links(cfg, desired.skill_links, desired.frozen_projects)
-    lines = describe(plan) + (scoped_skills.describe(links) if links.writes else [])
+    rules = rules_pending(cfg)
+    lines = describe(plan) + (scoped_skills.describe(links) if links.writes else []) + describe_rules(rules)
     if not lines:
         _out("In sync: native files match the desired state.")
         return 0
     for line in lines:
         _out(line)
-    raise DriftDetected(f"{len(plan.writes)} file(s) and {len(links.writes)} skill link(s) differ from the desired state",
+    raise DriftDetected(f"{len(plan.writes)} file(s) and {len(links.writes) + len(rules)} link(s) differ from the desired state",
                         hint="`arei apply` reconciles them")
 
 
@@ -178,12 +180,14 @@ def _projects_doc(cfg: Config) -> dict:
 
 
 def _write_projects(cfg: Config, doc: dict) -> None:
-    """Write projects.yaml, keeping the old file if the result does not validate."""
+    """Write projects.yaml, keeping its comments, and the old file if the result does not validate."""
     from .fsutil import read_bytes_or_none
+    from .yamledit import update_list
 
     path = cfg.root / "projects.yaml"
     old = read_bytes_or_none(path)
-    atomic_write(path, dump_yaml(doc).encode("utf-8"), mode=0o644)
+    text = update_list(old.decode("utf-8-sig"), "projects", doc["projects"]) if old else None
+    atomic_write(path, (text if text is not None else dump_yaml(doc)).encode("utf-8"), mode=0o644)
     try:
         load_config(cfg.root)
     except AreiError:
@@ -194,8 +198,9 @@ def _write_projects(cfg: Config, doc: dict) -> None:
         raise
 
 
-def _set_project(cfg: Config, path: Path, profiles: list[str], pid: str | None, *, replace: bool,
-                 options: dict[str, str] | None = None) -> str:
+def _set_project(cfg: Config, path: Path, profiles: list[str], pid: str | None, *, replace: bool = False,
+                 options: dict[str, str] | None = None) -> tuple[str, list[str]]:
+    """Register ``path``, or add profiles to its registration. Returns (id, resulting profiles)."""
     import re
 
     for p in profiles:
@@ -211,13 +216,10 @@ def _set_project(cfg: Config, path: Path, profiles: list[str], pid: str | None, 
     projects = doc.setdefault("projects", [])
     for q in projects:
         if canonical(expand_path(q["path"])) == target:
-            if replace:
-                q["profiles"] = list(dict.fromkeys(profiles))
-            else:
-                q["profiles"] = list(dict.fromkeys(list(q.get("profiles") or []) + profiles))
+            q["profiles"] = list(dict.fromkeys(([] if replace else list(q.get("profiles") or [])) + profiles))
             q.update(options or {})
             _write_projects(cfg, doc)
-            return q["id"]
+            return q["id"], q["profiles"]
     ids = {q["id"] for q in projects}
     base = pid or ("home" if target == canonical(real_home()) else re.sub(r"[^a-z0-9-]+", "-", target.name.lower()).strip("-") or "project")
     new_id, n = base, 2
@@ -227,7 +229,19 @@ def _set_project(cfg: Config, path: Path, profiles: list[str], pid: str | None, 
         new_id, n = f"{base}-{n}", n + 1
     projects.append({"id": new_id, "path": portable(str(target)), "profiles": list(dict.fromkeys(profiles)), **(options or {})})
     _write_projects(cfg, doc)
-    return new_id
+    return new_id, projects[-1]["profiles"]
+
+
+def _find_project(projects: list[dict], ref: str) -> dict:
+    """The registered project with this id, or at this path."""
+    for q in projects:
+        if q["id"] == ref:
+            return q
+    target = canonical(expand_path(ref))
+    for q in projects:
+        if canonical(expand_path(q["path"])) == target:
+            return q
+    raise ValidationError(f"no project with id or path '{ref}'", hint="see `arei project list`")
 
 
 def cmd_profile(args) -> int:
@@ -254,8 +268,8 @@ def cmd_profile(args) -> int:
     from .engine import apply
 
     with FileLock(cfg.root / "state" / "arei.lock", timeout=10.0):
-        pid = _set_project(cfg, path, args.profiles, args.id, replace=False)
-    _out(f"Project '{pid}' now uses profiles from projects.yaml; reconciling all clients.")
+        pid, profiles = _set_project(cfg, path, args.profiles, args.id)
+    _out(f"Project '{pid}' uses: {', '.join(profiles)}. Reconciling all clients.")
     if canonical(path) == canonical(real_home()):
         _out("note: in the home directory only Claude Code project config applies; Codex and Antigravity use their global files there.")
     return apply(load_config(cfg.root), dry_run=args.dry_run, out=_out)
@@ -271,26 +285,33 @@ def cmd_project(args) -> int:
         return 0
     if args.action == "add":
         if not args.path or not args.profile:
-            raise ValidationError("usage: arei project add PATH --profile NAME [--profile NAME ...] [--id ID]")
+            raise ValidationError("usage: arei project add PATH --profile NAME [--profile NAME ...] [--replace] [--id ID]")
         path = expand_path(args.path)
         if not path.is_dir():
             raise ValidationError(f"{contract_str(str(path))} is not a directory")
         with FileLock(cfg.root / "state" / "arei.lock", timeout=10.0):
             opts = {k: v for k, v in (("worktrees", args.worktrees), ("workspace_credentials", args.workspace_credentials)) if v}
-            pid = _set_project(cfg, path, args.profile, args.id, replace=True, options=opts)
-        _out(f"Registered project '{pid}'. Run `arei apply` to configure clients.")
+            pid, profiles = _set_project(cfg, path, args.profile, args.id, replace=args.replace, options=opts)
+        _out(f"Project '{pid}' uses: {', '.join(profiles)}. Run `arei apply` to configure clients.")
         return 0
     if args.action == "remove":
         if not args.path:
-            raise ValidationError("usage: arei project remove ID")
+            raise ValidationError("usage: arei project remove ID|PATH [--profile NAME ...]")
         with FileLock(cfg.root / "state" / "arei.lock", timeout=10.0):
             doc = _projects_doc(cfg)
-            before = len(doc.get("projects") or [])
-            doc["projects"] = [q for q in doc.get("projects") or [] if q["id"] != args.path]
-            if len(doc["projects"]) == before:
-                raise ValidationError(f"no project with id '{args.path}'")
+            doc["projects"] = projects = list(doc.get("projects") or [])
+            q = _find_project(projects, args.path)
+            if args.profile:  # detach these; the project stays registered
+                drop = {cfg.resolve_profile_name(p) for p in args.profile}
+                left = [p for p in q["profiles"] if cfg.resolve_profile_name(p) not in drop]
+                if len(left) == len(q["profiles"]):
+                    raise ValidationError(f"project '{q['id']}' does not use {', '.join(sorted(drop))}")
+                q["profiles"] = left
+            else:
+                projects.remove(q)
             _write_projects(cfg, doc)
-        _out(f"Removed project '{args.path}'. Run `arei apply` to remove its client configuration.")
+        _out((f"Project '{q['id']}' uses: {', '.join(q['profiles']) or 'no profiles'}." if args.profile else f"Removed project '{q['id']}'.")
+             + " Run `arei apply` to update the clients.")
         return 0
     raise ValidationError(f"unknown action {args.action}")
 
@@ -414,15 +435,8 @@ def cmd_skills(args) -> int:
 
 def cmd_doctor(args) -> int:
     from .doctor import render, run_checks
-    from .secrets import Vault
 
-    cfg = _cfg(args)
-    secrets, err = None, None
-    try:
-        secrets = Vault(cfg.secrets).load()
-    except AreiError as exc:
-        err = str(exc)
-    text, code = render(run_checks(cfg, secrets=secrets, vault_error=err), args.json)
+    text, code = render(run_checks(_cfg(args)), as_json=args.json, verbose=args.verbose)
     _out(text)
     return code
 
@@ -598,8 +612,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_profile)
     s = sub.add_parser("project", help="List, add or remove registered projects")
     s.add_argument("action", choices=["list", "add", "remove"])
-    s.add_argument("path", nargs="?", help="directory (add) or project id (remove)")
-    s.add_argument("--profile", action="append", default=[])
+    s.add_argument("path", nargs="?", help="directory (add), or project id or directory (remove)")
+    s.add_argument("--profile", action="append", default=[],
+                   help="add: profile to attach, on top of the project's current ones; remove: detach only this profile (repeatable)")
+    s.add_argument("--replace", action="store_true", help="add: use exactly the given profiles instead of adding them")
     s.add_argument("--id")
     s.add_argument("--worktrees", choices=["registered", "all"],
                    help="Codex/Antigravity workspace files in the registered checkout only (default) or in every worktree")
@@ -628,6 +644,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_skills)
     s = sub.add_parser("doctor", help="Health and security checks")
+    s.add_argument("--verbose", action="store_true", help="also list the checks that passed")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_doctor)
     s = sub.add_parser("probe", help="Check MCP servers directly: reachable, authorised and healthy (no model involved)")

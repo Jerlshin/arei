@@ -254,3 +254,45 @@ def test_doctor_pinning_detects_windows_cmd_launchers(ready):
     r = ready.cli("doctor", "--json")
     checks = {c["id"]: c for c in json.loads(r.out)["checks"]}
     assert checks["pinning"]["level"] == "warn" and "context7" in checks["pinning"]["message"]
+
+
+def test_doctor_prints_only_what_needs_attention(ready):
+    assert ready.cli("apply").code == 0
+    short, full = ready.cli("doctor"), ready.cli("doctor", "--verbose")
+    assert "[OK" not in short.out and "passed (--verbose lists all)" in short.out
+    assert "[OK" in full.out and len(full.out.splitlines()) > len(short.out.splitlines())
+    assert short.code == full.code
+
+
+def test_doctor_names_credential_files_the_policy_misses(ready):
+    write(ready.home / ".kaggle/kaggle.json", "{}")
+    assert ready.cli("apply").code == 0
+
+    def check():
+        return next(c for c in json.loads(ready.cli("doctor", "--json").out)["checks"] if c["id"] == "credential-files")
+
+    assert check()["level"] == "ok"
+    ready.edit_yaml("policies/safety.yaml", lambda d: next(r for r in d["catastrophic_denies"] if r["id"] == "no-secret-read").update(
+        paths=["${HOME}/.ssh/id_*"]))
+    assert check()["level"] == "warn" and "kaggle.json" in check()["message"]
+
+
+def test_doctor_reports_rules_that_load_twice(ready):
+    proj = ready.home / "proj"
+    proj.mkdir()
+    ready.add_project(proj, "web-qa")
+    assert ready.cli("apply").code == 0
+    assert "load it twice" not in ready.cli("doctor").out
+    write(proj / "AGENTS.md", (ready.arei / "rules/AGENTS.md").read_bytes())
+    assert "load it twice: ~/proj/AGENTS.md" in ready.cli("doctor").out.replace("\\", "/")
+
+
+@requires_sops
+def test_doctor_decrypts_the_vault_once(vaulted, monkeypatch):
+    from arei import secrets as sec
+
+    runs = []
+    real = sec.Vault._decrypt
+    monkeypatch.setattr(sec.Vault, "_decrypt", lambda self: runs.append(1) or real(self))
+    vaulted.cli("doctor")
+    assert len(runs) == 1

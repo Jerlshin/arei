@@ -71,6 +71,9 @@ def absolute(path: str, cwd: str | None) -> str | None:
     return norm(posixpath.join(cwd, path)) if cwd else None
 
 
+_GLOBS = frozenset("*?[")
+
+
 def _has_glob(masked: str) -> bool:
     return any(c in masked for c in "*?[")
 
@@ -95,6 +98,16 @@ def _glob_covers(pattern: str, target: str) -> bool:
 
 def _within(child: str, parent: str) -> bool:
     return child == parent or child.startswith(parent.rstrip("/") + "/")
+
+
+def _followed(path: str, *, last: bool = True) -> str:
+    """``path`` with symlinks resolved, up to its first wildcard: a second home may link
+    its ``.ssh`` or its projects to the first one's. ``last=False`` leaves a link in the
+    final position alone (`rm link` removes the link, not what it points to)."""
+    parts = path.split("/")
+    end = next((i for i, part in enumerate(parts) if _GLOBS.intersection(part)), len(parts) if last else len(parts) - 1)
+    head = "/".join(parts[:end])
+    return posixpath.join(norm(os.path.realpath(head)), *parts[end:]) if head else path
 
 
 # --------------------------------------------------------------------------- invocation
@@ -467,20 +480,20 @@ def _check(inv: Invocation, ctx: Context) -> str | None:
 
 
 def _zone(inv: Invocation, ctx: Context) -> str | None:
-    if not inv.name or not ctx.blocks:
+    def blocked(commands: list[str]) -> bool:
+        return inv.name in ([c.lower() for c in commands] if paths.IS_WINDOWS else commands)
+
+    if not inv.name or not any(blocked(commands) for _, _, commands in ctx.blocks):
         return None
-    here = [c for c in (ctx.session_cwd, inv.cwd) if c]
-    for cwd in here:
+    for cwd in (ctx.session_cwd, _followed(inv.cwd) if inv.cwd else None):
         best = None
         for prefixes, zone, commands in ctx.blocks:
             for prefix in prefixes:
                 p = norm(prefix)
-                if _within(cwd, p) and (best is None or len(p) > best[0]):
+                if cwd and _within(cwd, p) and (best is None or len(p) > best[0]):
                     best = (len(p), zone, commands)
-        if best:
-            names = [c.lower() for c in best[2]] if paths.IS_WINDOWS else best[2]
-            if inv.name in names:
-                return f"'{inv.name}' is blocked inside the '{best[1]}' zone (accident guard, not isolation)."
+        if best and blocked(best[2]):
+            return f"'{inv.name}' is blocked inside the '{best[1]}' zone (accident guard, not isolation)."
     return None
 
 
@@ -608,15 +621,21 @@ def _recursive_delete(inv: Invocation, rule: Rule, ctx: Context) -> str | None:
             if path is None:
                 continue
             globbed = _has_glob(alternative)
-            while globbed and _sweeping(path.rsplit("/", 1)[-1]):
-                path = path.rsplit("/", 1)[0] or "/"
-                globbed = _has_glob(path)
-            for p in protected:
-                if globbed:  # e.g. ~/Proj* reaching a protected directory
-                    if any(_glob_covers(path, a) for a in _ancestors(p)):
-                        return f"'{raw}' would delete {p}"
-                elif _within(p, path):
-                    return f"'{raw}' would delete {p}"
+            inside = globbed or raw in (".", "..") or raw.endswith(("/", "/.", "/.."))
+            for reached in dict.fromkeys((path, _followed(path, last=inside))):
+                if hit := _deletes(reached, globbed, protected):
+                    return f"'{raw}' would delete {hit}"
+    return None
+
+
+def _deletes(path: str, globbed: bool, protected: list[str]) -> str | None:
+    """The protected directory that deleting ``path`` would take with it."""
+    while globbed and _sweeping(path.rsplit("/", 1)[-1]):
+        path = path.rsplit("/", 1)[0] or "/"
+        globbed = _has_glob(path)
+    for p in protected:
+        if any(_glob_covers(path, a) for a in _ancestors(p)) if globbed else _within(p, path):  # globbed: ~/Proj*
+            return p
     return None
 
 
@@ -930,7 +949,10 @@ def _existing(patterns: tuple[str, ...]) -> list[str]:
 
 def secret_match(path: str, masked: str, rule: Rule, *, recursive: bool = False) -> bool:
     """Would reading ``path`` (normalised, absolute) expose a protected file?"""
+    return any(_exposes(reached, masked, rule, recursive) for reached in dict.fromkeys((path, _followed(path))))
 
+
+def _exposes(path: str, masked: str, rule: Rule, recursive: bool) -> bool:
     def excluded(p: str) -> bool:
         return any(fnmatchcase(p.rsplit("/", 1)[-1], e) for e in rule.exclude)
 
@@ -975,7 +997,7 @@ def _vault_decrypt(inv: Invocation, rule: Rule, ctx: Context) -> str | None:
     for a in inv.args:
         if a.resolved and not a.text.startswith("-"):
             path = absolute(a.text.split(" ")[0], inv.cwd)
-            if path and any(_glob_covers(norm(p), path) for p in rule.paths):
+            if path and any(_glob_covers(norm(p), reached) for p in rule.paths for reached in (path, _followed(path))):
                 return f"'{a.text}' is the credential vault"
     return None
 

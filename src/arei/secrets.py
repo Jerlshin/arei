@@ -60,12 +60,18 @@ def _classify_sops_failure(stderr: str) -> str:
 class Vault:
     def __init__(self, cfg: SecretsConfig):
         self.cfg = cfg
+        self._doc: dict | None = None  # decrypted once per instance; every sops run costs time
 
     @property
     def enabled(self) -> bool:
         return self.cfg.backend == "sops-age"
 
     def _decrypt_doc(self) -> dict:
+        if self._doc is None:
+            self._doc = self._decrypt()
+        return dict(self._doc)
+
+    def _decrypt(self) -> dict:
         if not self.enabled:
             return {}
         if self.cfg.vault_file is None:
@@ -206,7 +212,7 @@ class Vault:
             raise ValidationError(
                 "your age identity is not a recipient in .sops.yaml; refusing to write a vault you could not decrypt"
             )
-        doc = self._decrypt_doc()
+        doc = self._decrypt()  # not a remembered copy: the file may have changed
         for k, v in changes.items():
             if v is None:
                 doc.pop(k, None)
@@ -215,6 +221,7 @@ class Vault:
         ciphertext = self._encrypt(doc)
         self._verify_ciphertext(ciphertext, doc)
         atomic_write(self.cfg.vault_file, ciphertext.encode("utf-8"), mode=0o600)
+        self._doc = doc
 
 
 def redact(text: str, secret_values: dict[str, str]) -> str:

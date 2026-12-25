@@ -21,15 +21,30 @@ catastrophic_denies:
   - id: no-secret-read
     description: Reading, copying or sending a private credential
     check: secret_read
+    # Files that hold a credential and nothing else. `arei doctor` names the ones on
+    # this machine that this list does not cover.
     paths:
       - "${HOME}/.config/sops/age/keys.txt"
       - "${HOME}/.aws/credentials"
       - "${HOME}/.ssh/id_*"
+      - "${HOME}/.netrc"
+      - "${HOME}/.git-credentials"
+      - "${HOME}/.config/gcloud/application_default_credentials.json"
+      - "${HOME}/.config/gcloud/credentials.db"
+      - "${HOME}/.cache/huggingface/token"
+      - "${HOME}/.cache/huggingface/stored_tokens"
+      - "${HOME}/.kaggle/kaggle.json"
       - "${HOME}/.claude/oauth_token"
+      - "${HOME}/.claude/.credentials.json"
       - "${HOME}/.claude-*/oauth_token"
+      - "${HOME}/.claude-*/.credentials.json"
       - "${HOME}/.codex/auth.json"
+      - "${HOME}/.codex/.credentials.json"
       - "${HOME}/.gemini/oauth_creds.json"
+      - "${HOME}/.gemini/mcp-oauth-tokens.json"
       - "${HOME}/.gemini/jetski-standalone-oauth-token"
+      - "${HOME}/.gemini/antigravity/mcp_oauth_tokens.json"
+      - "${HOME}/.gemini/antigravity-cli/antigravity-oauth-token"
     dirs: ["${HOME}/.ssh", "${HOME}/.aws", "${HOME}/.config/sops", "${HOME}/.config/sops/age"]
     exclude: ["*.pub"]
   - id: no-vault-decrypt

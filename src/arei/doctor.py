@@ -13,12 +13,25 @@ from pathlib import Path
 
 from . import __version__
 from .config import Config
+from .desired import DesiredState
 from .errors import AreiError
 from .fsutil import read_bytes_or_none
-from .paths import IS_WINDOWS, canonical, contract_str, find_executable, is_within, platform_id, real_home
+from .paths import IS_WINDOWS, canonical, contract_str, expand_path, find_executable, is_within, platform_id, real_home
 from .state import StateDir
 
 UNPINNED_RE = re.compile(r"^(@?[A-Za-z0-9._/-]+)@latest$")
+
+# Where clients and common tools keep a token and nothing an agent has a reason to read.
+# The policy template protects all of them.
+CREDENTIAL_FILES = (
+    "~/.claude/.credentials.json", "~/.claude/oauth_token", "~/.claude-*/.credentials.json", "~/.claude-*/oauth_token",
+    "~/.codex/auth.json", "~/.codex/.credentials.json",
+    "~/.gemini/oauth_creds.json", "~/.gemini/mcp-oauth-tokens.json", "~/.gemini/jetski-standalone-oauth-token",
+    "~/.gemini/antigravity/mcp_oauth_tokens.json", "~/.gemini/antigravity-cli/antigravity-oauth-token",
+    "~/.config/sops/age/keys.txt", "~/.ssh/id_*", "~/.aws/credentials", "~/.netrc", "~/.git-credentials",
+    "~/.config/gcloud/application_default_credentials.json", "~/.config/gcloud/credentials.db",
+    "~/.cache/huggingface/token", "~/.cache/huggingface/stored_tokens", "~/.kaggle/kaggle.json",
+)
 
 
 @dataclass
@@ -35,13 +48,44 @@ def _mode(p: Path) -> int | None:
         return None
 
 
-def _check_project_skills(cfg: Config, secrets: dict[str, str], add) -> None:
-    from . import scoped_skills
-    from .desired import build
+def _check_credential_files(cfg: Config, add) -> None:
+    """Credential files on this machine that the accident guard would let an agent read."""
+    import glob
 
-    if not any(scoped_skills.scoped_names(cfg, p) for p in cfg.profiles):
+    from .safety_hook import decide_file, load_policy
+
+    rules, _ = load_policy(cfg.root)
+    if not any(r.check == "secret_read" for r in rules):
+        return  # the user removed the rule on purpose
+    homes = [real_home(), *cfg.targets.antigravity_shared_homes]
+    found = {f for home in homes for pattern in CREDENTIAL_FILES for f in glob.glob(str(home) + pattern[1:]) if not f.endswith(".pub")}
+    exposed = sorted(f for f in found if os.path.isfile(f) and not decide_file("Read", {"file_path": f}, "", rules))
+    add("credential-files", "warn" if exposed else "ok",
+        f"not protected by the no-secret-read rule in policies/safety.yaml: {', '.join(map(contract_str, exposed))}" if exposed
+        else f"{len(found)} credential file(s) covered by the accident guard")
+
+
+def _check_duplicate_rules(cfg: Config, add) -> None:
+    """Folders whose own instructions are the shared rules again: sessions there pay for them twice."""
+    from .linkage import rules_source, rules_targets
+
+    shared = read_bytes_or_none(rules_source(cfg))
+    if not shared:
         return
-    desired = build(cfg, secrets)
+    global_files = {expand_path(p) for p in rules_targets(cfg)}
+    folders = dict.fromkeys([cfg.root, *(p.path for p in cfg.projects)])
+    twice = [f for folder in folders for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".claude/CLAUDE.md")
+             if (f := folder / name) not in global_files and f.is_file() and f.read_bytes() == shared]
+    if twice:
+        add("rules", "warn", "same text as the shared rules, so sessions in that folder load it twice: "
+            + ", ".join(contract_str(str(f)) for f in twice))
+
+
+def _check_project_skills(cfg: Config, desired: DesiredState | None, add) -> None:
+    from . import scoped_skills
+
+    if desired is None or not any(scoped_skills.scoped_names(cfg, p) for p in cfg.profiles):
+        return
     links = scoped_skills.plan_links(cfg, desired.skill_links, desired.frozen_projects)
     problems = [d.message for d in desired.diagnostics if d.level == "warn" and "skill" in d.message]
     problems += [f"{contract_str(str(c.path))}: {c.detail}" for c in links.changes if c.kind == "conflict"]
@@ -51,7 +95,7 @@ def _check_project_skills(cfg: Config, secrets: dict[str, str], add) -> None:
         "; ".join(problems[:6]) if problems else f"{len(desired.skill_links)} link(s) in place")
 
 
-def run_checks(cfg: Config, *, secrets: dict[str, str] | None, vault_error: str | None) -> list[Check]:
+def run_checks(cfg: Config) -> list[Check]:
     from .desired import build
     from .engine import make_plan
     from .hooks import status as hook_status
@@ -68,7 +112,9 @@ def run_checks(cfg: Config, *, secrets: dict[str, str] | None, vault_error: str 
     add("config", "ok", f"configuration valid ({len(cfg.servers)} servers, {len(cfg.profiles)} profiles, {len(cfg.projects)} projects)")
 
     # Vault
-    vs = Vault(cfg.secrets).status()
+    vault = Vault(cfg.secrets)
+    vs = vault.status()
+    secrets = vault.load() if vs.state == "ok" else {}
     if vs.state == "ok":
         add("vault", "ok", f"SOPS+age vault decrypts ({len(vs.populated)} populated, {len(vs.empty)} empty)")
     elif vs.state == "disabled":
@@ -76,7 +122,7 @@ def run_checks(cfg: Config, *, secrets: dict[str, str] | None, vault_error: str 
     elif vs.state == "absent":
         add("vault", "warn", "vault file not found; servers needing credentials are skipped")
     else:
-        add("vault", "fail", f"vault: {vs.detail or vault_error or 'error'}")
+        add("vault", "fail", f"vault: {vs.detail or 'error'}")
     if cfg.secrets.age_key_file and cfg.secrets.age_key_file.exists() and not IS_WINDOWS:
         m = _mode(cfg.secrets.age_key_file)
         add("age-key", "ok" if m is not None and not (m & 0o077) else "fail", f"age identity mode {oct(m or 0)}")
@@ -92,9 +138,10 @@ def run_checks(cfg: Config, *, secrets: dict[str, str] | None, vault_error: str 
         add("journal", "fail", str(exc))
     if j:
         add("journal", "fail", f"interrupted '{j.get('operation')}' transaction; run `arei recover`")
+    desired = None
     try:
-        desired = build(cfg, secrets or {})
-        plan = make_plan(cfg, desired, st.load_ledger(), secrets or {})
+        desired = build(cfg, secrets)
+        plan = make_plan(cfg, desired, st.load_ledger(), secrets)
         n = len(plan.writes)
         if plan.conflicts:
             add("drift", "warn", f"{len(plan.conflicts)} conflicting entr(y/ies); see `arei plan`")
@@ -106,7 +153,6 @@ def run_checks(cfg: Config, *, secrets: dict[str, str] | None, vault_error: str 
         add("restricted", "info", f"restricted projects (no capabilities configured): {', '.join(restricted) or 'none'}")
     except AreiError as exc:
         add("drift", "fail", f"cannot plan: {exc}")
-        plan = None
 
     # Permissions and plaintext credentials in files AREI manages
     if not IS_WINDOWS:
@@ -167,6 +213,11 @@ def run_checks(cfg: Config, *, secrets: dict[str, str] | None, vault_error: str 
         else:
             add("hook", "warn" if h.note else "ok", f"{h.client}: accident guard installed" + (f"; {h.note}" if h.note else ""))
 
+    try:
+        _check_credential_files(cfg, add)
+    except Exception as exc:  # noqa: BLE001 - whatever makes the hook allow everything
+        add("credential-files", "fail", f"the accident guard cannot load its policy: {exc}")
+
     # Entry points (interpreter consistency)
     for name in ("arei", "arei-memory", "arei-safety-hook"):
         p = find_executable(name)
@@ -183,7 +234,8 @@ def run_checks(cfg: Config, *, secrets: dict[str, str] | None, vault_error: str 
     if cfg.skills:
         add("skills", "ok" if not bad_skills else "warn", "skill mirrors consistent" if not bad_skills else
             "; ".join(f"{contract_str(str(s.dest))}: {s.state}" for s in bad_skills[:6]))
-    _check_project_skills(cfg, secrets or {}, add)
+    _check_duplicate_rules(cfg, add)
+    _check_project_skills(cfg, desired, add)
 
     # Supply chain: unpinned launchers
     unpinned = []
@@ -267,12 +319,13 @@ def _entry_interpreter(path: Path) -> tuple[bool, str]:
     return ok, f"{contract_str(str(path))} -> {contract_str(interp[0])}" + ("" if ok else " (missing interpreter)")
 
 
-def render(checks: list[Check], as_json: bool) -> tuple[str, int]:
-    failed = any(c.level == "fail" for c in checks)
+def render(checks: list[Check], *, as_json: bool = False, verbose: bool = False) -> tuple[str, int]:
+    """Text or JSON, and the exit code. The text names only what needs attention unless ``verbose``."""
+    count = {level: sum(c.level == level for c in checks) for level in ("ok", "info", "warn", "fail")}
+    code = 1 if count["fail"] else 0
     if as_json:
-        return json.dumps({"healthy": not failed, "checks": [asdict(c) for c in checks]}, indent=2), (1 if failed else 0)
-    tag = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL", "info": "INFO"}
-    lines = [f"  [{tag[c.level]}] {c.id:17s} {c.message}" for c in checks]
-    lines.append("")
-    lines.append("Healthy." if not failed else f"{sum(c.level == 'fail' for c in checks)} check(s) failed.")
-    return "\n".join(lines), (1 if failed else 0)
+        return json.dumps({"healthy": not code, "checks": [asdict(c) for c in checks]}, indent=2), code
+    shown = [c for c in checks if verbose or c.level in ("warn", "fail")]
+    lines = [f"  [{c.level.upper():4s}] {c.id:17s} {c.message}" for c in shown]
+    summary = f"{'Not healthy' if code else 'Healthy'}: {count['fail']} failed, {count['warn']} warning(s), {count['ok']} passed"
+    return "\n".join([*lines, *([""] if lines else []), summary + ("." if verbose else " (--verbose lists all).")]), code
