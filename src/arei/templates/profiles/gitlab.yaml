@@ -1,0 +1,5 @@
+schema_version: 3
+name: gitlab
+description: GitLab repositories, issues, merge requests and pipelines (project-scoped)
+mcps: [gitlab]
+skills: []

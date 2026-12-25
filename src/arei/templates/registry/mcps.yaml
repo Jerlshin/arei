@@ -118,3 +118,11 @@ servers:
       X-Goog-Api-Key: "${DEVELOPERKNOWLEDGE_API_KEY}"
     auth: header
     provenance: {source: remote, publisher: Google, data_destination: developerknowledge.googleapis.com}
+
+  gitlab:
+    tier: profile
+    profiles: [gitlab]
+    transport: http
+    url: https://gitlab.com/api/v4/mcp
+    auth: oauth
+    provenance: {source: remote, publisher: GitLab, data_destination: gitlab.com, notes: "OAuth (dynamic client registration) handled by each client; change url for self-managed instances"}

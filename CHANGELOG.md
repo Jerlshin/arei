@@ -4,7 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- Bundled project-scoped `gitlab` profile and `gitlab` MCP server template (`https://gitlab.com/api/v4/mcp`, OAuth), kept out of `core` so it is attached only to projects that use GitLab (`arei project add PATH --profile gitlab`).
+
 ### Fixed
+- `rules_targets()` no longer dereferences leaf symlinks when deduplicating targets, so `arei rules status`, `arei doctor`, and `arei uninstall` see every linked client rules file on macOS and Linux instead of collapsing them to one.
 - Windows: the accident-guard hook never ran in Claude Code. AREI wrote its command as `C:\Users\you\.local\bin\arei-safety-hook.exe`, and Claude Code runs hook commands with Git Bash, which strips unquoted backslashes (`C:Usersyou...: command not found`, exit 127). Hook commands are now written with forward slashes, and double-quoted with POSIX-safe escaping when the path contains whitespace or shell metacharacters. `arei apply` repairs broken existing Claude Code and Antigravity hook entries (leaving Codex untouched to preserve hook trust), and `arei status`, `arei hooks status` and `arei doctor` report them.
 - `arei hooks test` runs the hook command through the client shell (`/bin/sh`, or Git Bash on Windows, with fallback discovery for Scoop/Chocolatey shims and standard install paths) instead of executing it directly, so it fails where the client would.
 - Windows: per-project MCP servers were written under `projects["C:\\Users\\you\\..."]` in Claude Code's `.claude.json`, but Claude Code keys projects as `C:/Users/you/...`, so registered projects never got their servers. They are now written under the forward-slash key, and the next `arei apply` moves entries written under the old key.

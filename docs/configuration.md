@@ -97,7 +97,7 @@ skills: []
 # restricted: true        marks projects using it as restricted work
 ```
 
-Bundled profiles: `core` (the global baseline: repowise, github, arxiv, openalex, exa, context7), `research-ml`, `scholarly-writing`, `web-qa`, `deep-web`, `aws-cloud`, `google-dev`, `employer-guard`, `restricted`. `arei profile list` and `arei profile show NAME` show the effective sets.
+Bundled profiles: `core` (the global baseline: repowise, github, arxiv, openalex, exa, context7), `research-ml`, `scholarly-writing`, `web-qa`, `deep-web`, `aws-cloud`, `google-dev`, `gitlab`, `employer-guard`, `restricted`. `arei profile list` and `arei profile show NAME` show the effective sets.
 
 ## projects.yaml
 

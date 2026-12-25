@@ -578,3 +578,43 @@ def test_migration_snapshots_are_never_pruned(ready):
     prune(snaps, 1, set())
     left = [s for s, _ in list_snapshots(snaps)]
     assert ids[0] in left and ids[-1] in left
+
+
+def test_gitlab_profile_is_project_scoped_across_all_clients(ready):
+    """GitLab MCP is opt-in per project, never global, and renders OAuth across all clients."""
+    import tomllib
+
+    gl_proj = ready.home / "gl-proj"
+    other_proj = ready.home / "other-proj"
+    gl_proj.mkdir()
+    other_proj.mkdir()
+    ready.add_project(gl_proj, "gitlab")
+    ready.add_project(other_proj, "web-qa")
+    r = ready.cli("apply")
+    assert r.code == 0, r.err
+
+    # Never written to global configs
+    claude = json.loads((ready.home / ".claude.json").read_text(encoding="utf-8"))
+    codex = tomllib.loads((ready.home / ".codex/config.toml").read_text(encoding="utf-8"))
+    agy = json.loads((ready.home / ".gemini/config/mcp_config.json").read_text(encoding="utf-8"))
+    assert "gitlab" not in claude.get("mcpServers", {})
+    assert "gitlab" not in codex.get("mcp_servers", {})
+    assert "gitlab" not in agy.get("mcpServers", {})
+
+    # Written only to the project with the gitlab profile
+    gl_key = gl_proj.resolve().as_posix()
+    other_key = other_proj.resolve().as_posix()
+    assert claude["projects"][gl_key]["mcpServers"]["gitlab"] == {"type": "http", "url": "https://gitlab.com/api/v4/mcp"}
+    assert "gitlab" not in claude["projects"].get(other_key, {}).get("mcpServers", {})
+
+    gl_codex = tomllib.loads((gl_proj / ".codex/config.toml").read_text(encoding="utf-8"))
+    assert gl_codex["mcp_servers"]["gitlab"] == {"url": "https://gitlab.com/api/v4/mcp"}
+    assert "gitlab" not in tomllib.loads((other_proj / ".codex/config.toml").read_text(encoding="utf-8")).get("mcp_servers", {})
+
+    gl_agy = json.loads((gl_proj / ".agents/mcp_config.json").read_text(encoding="utf-8"))
+    assert gl_agy["mcpServers"]["gitlab"] == {"disabled": False, "serverUrl": "https://gitlab.com/api/v4/mcp"}
+    assert "gitlab" not in json.loads((other_proj / ".agents/mcp_config.json").read_text(encoding="utf-8")).get("mcpServers", {})
+
+    # Probe recognises client-managed OAuth
+    pr = ready.cli("probe", "--server", "gitlab")
+    assert pr.code == 0 and "oauth" in pr.out
