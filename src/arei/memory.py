@@ -149,6 +149,16 @@ class Memory:
                     best, best_len = zone.name, len(s)
         return best, None
 
+    def _label(self, hub_name: str, zone: str) -> str:
+        """The hub's folder within its zone: ``paper`` for ``~/research/paper``."""
+        folders = [real_home(), *(self.cfg.zones[zone].paths if zone in self.cfg.zones else ())]
+        inside = [f for f in folders if f"{hub_name}-".lower().startswith(f"{slug(canonical(f))}-".lower())]
+        if not inside:
+            return hub_name
+        folder = max(inside, key=lambda f: len(str(f)))
+        rest = hub_name[len(slug(canonical(folder))):].strip("-")
+        return rest or ("home" if canonical(folder) == canonical(real_home()) else folder.name)
+
     def project_root(self) -> Path:
         """Root of the current project; in a linked worktree that of the main checkout."""
         if info := repo_info(self.cwd):
@@ -176,7 +186,6 @@ class Memory:
         out: list[Hub] = []
         if self.cfg.memory_global_dir.is_dir():
             out.append(Hub("arei-global", self.cfg.default_zone, self.cfg.memory_global_dir, None, "arei-global", "arei-global"))
-        home = slug(canonical(real_home())) + "-"
         seen: set[Path] = set()
         for d in self.cfg.memory_claude_dirs:
             cd = canonical(d)
@@ -188,7 +197,7 @@ class Memory:
                     continue
                 name = mem.parent.name
                 zone, pid = self.classify(name)
-                out.append(Hub(name, zone, mem, pid, "claude", pid or name.removeprefix(home).lstrip("-") or name))
+                out.append(Hub(name, zone, mem, pid, "claude", self._label(name, zone)))
         root = self.log_root()
         if any((root / rel).is_file() for rel in CONTINUITY_FILES):
             proj, name = self.cfg.session_project(self.cwd), f"repo:{self.project_name()}"

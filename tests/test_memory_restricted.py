@@ -136,9 +136,13 @@ def test_names_that_start_with_a_dash_are_accepted(notes):
 
 
 def test_printed_hub_names_can_be_typed_back(notes):
-    label = next(ln.split("] ", 1)[1].rsplit(" (", 1)[0] for ln in notes.memory("projects", cwd=notes.demo).out.splitlines() if "Demo" in ln)
-    assert not label.startswith("-")
-    assert notes.memory("read", label, "leakage.md", cwd=notes.demo).code == 0
+    """A hub is shown as its folder within the zone; the project id and the full name work too."""
+    notes.add_project(notes.demo, "research-ml", pid="my-demo")
+    write(notes.home / ".claude/projects" / memory.slug(notes.home) / "memory/a.md", "x")
+    shown = [ln.split("] ", 1)[1].rsplit(" (", 1)[0] for ln in notes.memory("projects", cwd=notes.demo).out.splitlines() if "] " in ln]
+    assert "Demo" in shown and "home" in shown
+    for name in ("Demo", "my-demo", notes.hub.parent.name):
+        assert notes.memory("read", name, "leakage.md", cwd=notes.demo).code == 0, name
 
 
 def test_unchanged_files_are_not_read_again(notes, monkeypatch):
