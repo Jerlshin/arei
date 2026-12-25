@@ -38,13 +38,16 @@ AREI is a single Python package with no service component. Every command is a sh
 | `snapshots.py` | Age-encrypted pre-change snapshots, verification, retention. |
 | `fsutil.py` | Atomic replacement, owner-only creation, fingerprints, cross-process file lock. |
 | `secrets.py` | SOPS+age vault access; values stay in memory. |
-| `linkage.py` | Shared rules file links and skill mirrors (only ever adds links). |
+| `linkage.py` | Shared rules file links and skill mirrors (only ever adds links). `arei apply` creates missing rules links and refreshes managed copies. |
 | `scoped_skills.py` | Profile-scoped skill links in projects; records and removes only its own. |
-| `safety_hook.py`, `hooks.py` | The cross-client accident-guard hook and its self-test. |
+| `safety_hook.py`, `hooks.py` | The cross-client accident-guard hook and its self-test. The hook runs before every shell command, so it imports little and keeps the parsed policy in `state/policy-cache.json`, which is replaced when a policy file changes. |
 | `shellparse.py`, `guards.py` | Shell lexer and the structured checks the hook runs on parsed commands. |
-| `memory.py` | `arei-memory`: zone-scoped FTS5 search and handoffs. |
+| `memory.py` | `arei-memory`: zone-scoped FTS5 search, the project briefing and handoffs. |
+| `context.py` | Estimates what a session starts with, per client (`arei context`). |
+| `yamledit.py` | Edits one list in a YAML file and keeps its comments and layout (`arei project add/remove`). |
+| `gitutil.py` | Repository roots, linked worktrees and tracked files. |
 | `restricted.py` | Restricted-work classification and the fail-closed launcher. |
-| `probe.py` | Direct MCP probes (handshake, `tools/list`, optional tool call). |
+| `probe.py` | Direct MCP probes (handshake, `tools/list`, optional tool call), several at a time. |
 | `doctor.py` | Read-only health and security posture checks. |
 | `migrate.py` | v2 → v3 conversion. |
 
@@ -106,6 +109,8 @@ Projects are registered in `projects.yaml` (directly or via `arei project add`).
 - Claude Code receives per-project servers in the user file, keyed by the Git repository root. A project registered below a repository root gets a warning, because Claude and Codex resolve project configuration at the root.
 - Codex and Antigravity receive workspace files in the registered checkout. Linked worktrees of the same repository are configured only with `worktrees: all`; otherwise `arei plan` notes how many were skipped.
 - Removing a profile from a project removes the corresponding entries from every file that had them.
+
+A linked worktree can be anywhere; Codex keeps its own under `~/.codex/worktrees`. The hook's zone blocks, `arei run`, `arei zones` and `arei-memory` therefore go by the repository the worktree belongs to, not only by its path. A submodule is a repository of its own.
 
 ## Restricted work
 

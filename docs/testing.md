@@ -11,14 +11,18 @@ The suite needs no credentials, network access or installed agents. Every test b
 | File | Covers |
 |---|---|
 | `test_engine.py` | Planning, ownership, conflicts and adoption, the invariant proof, malformed files, worktrees, concurrency (two AREI processes; a native edit between plan and write), interrupted applies and recovery, semantic and exact rollback (modes, deleted files, ordering rules), snapshot encryption and verification, path authorisation on restore, uninstall, restricted projects. |
+| `test_scoped_skills.py` | Skills linked into projects by profile, and their removal. |
 | `test_render_config.py` | Credential rendering per client and scope, schema and semantic validation, value-free error messages, `local-file` rules. |
+| `test_yamledit.py` | Edits to `projects.yaml` that keep comments and layout. |
 | `test_secrets_cli.py` | Vault writes (stdin only, recipient checks, decrypt verification), CLI commands, doctor, drift exit codes, hook and rules installation. |
-| `test_memory_restricted.py` | Zone-scoped memory search and reads, handoffs, the fail-closed launcher and the `os-user` backend (with real `access(2)` checks). |
+| `test_memory_restricted.py` | Zone-scoped memory search and reads, the briefing, handoffs and their archive, worktrees, an index that is damaged or cannot be written, the fail-closed launcher and the `os-user` backend (with real `access(2)` checks). |
+| `test_context.py` | The session estimate per client and project. |
+| `test_guard.py` | The shell parser and the structured checks: spellings that must be denied, commands that must pass, links and worktrees, inputs built to be slow. |
 | `test_hook.py` | Deny and allow cases, payload shapes of all three clients, zone command blocks, fail-open behaviour, the hook process contract. |
 | `test_migrate.py` | v2 → v3 conversion, snapshots, `--config-only`, the first apply after migration, secondary homes. |
-| `test_probe.py` | MCP probing against a fake stdio server and an HTTP server with bearer authentication: pagination, health thresholds, tool calls, unauthorised and unreachable states. |
+| `test_probe.py` | MCP probing against a fake stdio server and an HTTP server with bearer authentication: pagination, health thresholds, tool calls, unauthorised and unreachable states, concurrency. |
 
-On Windows, eight tests that assert POSIX file modes or symlink semantics are skipped (Windows files inherit directory ACLs instead); everything else, including the vault, locking, rollback, handoffs and hook tests, runs on all three platforms.
+On Windows, tests that assert POSIX file modes or symlink semantics are skipped (Windows files inherit directory ACLs instead); everything else, including the vault, locking, rollback, handoffs and hook tests, runs on all three platforms.
 
 Vault tests need `sops` and `age`. Locally they are skipped when the tools are missing; with `AREI_REQUIRE_SOPS=1` (set in CI) they fail instead, so CI can never pass by skipping them.
 

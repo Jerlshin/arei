@@ -6,10 +6,8 @@ for one folder, so that a skill, server or paragraph that is not worth its price
 can be moved to a project profile or dropped.
 
 Token counts are estimates (four characters each). What each client loads at the
-start follows its documentation (see docs/compatibility.md): Claude Code and
-Antigravity list skills with their descriptions, Codex by name and location; tool
-definitions are loaded when they are first used. MCP sizes come from the last
-``arei probe``, which stores them in ``state/mcp-sizes.json``.
+start follows its documentation, summed up in docs/compatibility.md. MCP sizes come
+from the last ``arei probe``, which stores them in ``state/mcp-sizes.json``.
 """
 
 from __future__ import annotations
@@ -26,7 +24,7 @@ from .paths import canonical, contract_str, expand_path
 
 CLIENTS = ("claude", "codex", "antigravity")
 _DESCRIPTION_CAP = 1536  # characters of a skill description Claude Code lists
-_INSTRUCTION_CAP = 512  # tokens of a server's instructions Claude Code keeps
+_INSTRUCTION_CAP = 1024  # tokens (4,096 characters) of a server's instructions it keeps
 
 
 def estimate(text: str) -> int:
@@ -116,7 +114,10 @@ def _instruction_files(folder: Path, root: Path, own: set[Path]) -> dict[Path, s
     inside = [d for d in upwards if d == root or root in d.parents]
     for d in inside:
         add("codex", "AGENTS.override.md", folders=[d]) or add("codex", "AGENTS.md", folders=[d])
-    add("antigravity", "AGENTS.md", "GEMINI.md", folders=[root])
+        for rule in sorted((d / ".agents" / "rules").glob("*.md")):
+            if front_matter(rule).get("trigger") == "always_on":
+                out.setdefault(rule, set()).add("antigravity")
+    add("antigravity", "AGENTS.md", "GEMINI.md", ".agents/AGENTS.md", ".agents/GEMINI.md", folders=inside)
     return out
 
 
@@ -145,8 +146,13 @@ def report(cfg: Config, folder: Path) -> Report:
         "antigravity": [t.antigravity.config.parent / "skills", root / ".agents" / "skills"] if t.antigravity else [],
     }
     skills = {c: _skills(places[c]) for c in clients}
-    listed = {c: sum(estimate(f"{name}: {folder}" if c == "codex" else f"{name}: {_description(folder)[:_DESCRIPTION_CAP]}")
-                     for name, folder in found.items()) for c, found in skills.items()}
+
+    def entry(client: str, name: str, folder: Path) -> str:
+        if client == "claude":
+            return f"{name}: {_description(folder)[:_DESCRIPTION_CAP]}"
+        return f"{name}: {folder / 'SKILL.md'}" + (f" {_description(folder)}" if client == "antigravity" else "")
+
+    listed = {c: sum(estimate(entry(c, *skill)) for skill in found.items()) for c, found in skills.items()}
     if any(listed.values()):
         out.rows.append((f"{max(map(len, skills.values()))} skills", listed))
 

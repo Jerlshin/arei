@@ -15,7 +15,7 @@ secrets/.sops.yaml          SOPS creation rules (age recipients)
 secrets/secrets.sops.yaml   the encrypted vault
 memory/global/              global memory notes
 evals/                      your own evaluation scripts (`arei eval`)
-state/                      ledger, journal, receipt, snapshots, lock (never commit)
+state/                      ledger, journal, receipt, snapshots, lock, caches (never commit)
 ```
 
 ## manifest.yaml
@@ -83,7 +83,7 @@ servers:
 - `${NAME}` references resolve from the vault at apply time. A server whose required credentials are missing is skipped with a diagnostic instead of being written half-configured.
 - `auth: oauth` servers are written without credentials; each client performs its own OAuth flow.
 - `healthcheck` drives `arei probe`: `min_tools` and `expected_tools` decide *healthy*.
-- `adapters.<client>` holds client-specific fields (for example Codex `enabled_tools`, `startup_timeout_sec`); `adapters.claude_profiles` limits a server to named Claude targets.
+- `adapters.<client>` holds client-specific fields (for example Codex `enabled_tools` and `startup_timeout_sec`, Antigravity `enabledTools` and `disabledTools`); `adapters.claude_profiles` limits a server to named Claude targets.
 
 ## profiles/*.yaml
 
@@ -111,6 +111,7 @@ projects:
     workspace_credentials: reference # reference (default) | local-file
 ```
 
+- `arei project add` and `arei project remove` edit this file in place and keep its comments.
 - `worktrees: all` also writes Codex/Antigravity workspace files into every linked worktree of the repository.
 - `workspace_credentials: local-file` writes credential values into the project's owner-only, Git-excluded workspace files, for clients that cannot read environment references. Allowed only in `standard` zones; `doctor` warns about it.
 
@@ -137,7 +138,7 @@ zones:
     blocked_commands: [gpu-run, colab]
 ```
 
-A path belongs to the zone with the longest matching prefix. `arei zones` lists zones; `arei zones PATH` shows the zone of a path. Classifications are explained in [Security model](security.md#trust-zones-are-accident-guards); the `isolation` block for restricted zones in [Restricted work](restricted-work.md).
+A path belongs to the zone with the longest matching prefix, and a linked Git worktree to the zone of its repository. `arei zones` lists zones; `arei zones PATH` shows the zone of a path. `blocked_mcps` keeps servers out of the zone's projects; it cannot take away a server that the global profile gives to every session, and `arei validate` warns about that combination. Classifications are explained in [Security model](security.md#trust-zones-are-accident-guards); the `isolation` block for restricted zones in [Restricted work](restricted-work.md).
 
 ## policies/safety.yaml
 
@@ -160,7 +161,7 @@ A rule has either `check` or `regex`.
 | `secret_read` | printing, copying or sending a listed file; on Claude Code also `Read` and `Grep` of it | `paths`, `dirs`, `exclude` |
 | `vault_decrypt` | `sops` decrypt, edit or exec on a listed file | `paths` |
 
-Checks parse the command: quoted text, comments, search patterns, commit messages and here-document bodies are data and never match. `bash -c`, `eval`, command substitutions, wrappers such as `sudo` and `env`, `cd` and simple variable assignments are followed. A value known only at run time (`rm -rf "$DIR"`) is not guessed.
+Checks parse the command: quoted text, comments, search patterns, commit messages and here-document bodies are data and never match. `bash -c`, `eval`, command substitutions, wrappers such as `sudo` and `env`, `cd` and simple variable assignments are followed. Symbolic links are resolved, so a protected folder is also protected under its other names. A value known only at run time (`rm -rf "$DIR"`) is not guessed.
 
 `regex` rules are Python regular expressions matched against the **raw** command text, so they also match quoted text. Test changes with `arei hooks test`.
 

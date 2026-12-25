@@ -53,7 +53,7 @@ A `guarded` zone is a reasonable way to avoid *accidentally* using personal comp
 
 ## The accident-guard hook
 
-`arei-safety-hook` is installed as a pre-tool-use hook in all three clients. It parses the shell command and denies a short list of actions: recursive deletion of `/`, the home directory or a protected folder, force-pushing `main`/`master`, reading private credential files, decrypting the vault, and zone-blocked commands. It also checks Claude Code's `Read` and `Grep` and Antigravity's `read_file` against the protected files. Rules come only from `policies/safety.yaml` and `policies/trust-zones.yaml`.
+`arei-safety-hook` is installed as a pre-tool-use hook in all three clients. It parses the shell command and denies a short list of actions: recursive deletion of `/`, the home directory or a protected folder, force-pushing `main`/`master`, reading private credential files, decrypting the vault, and zone-blocked commands. It covers Claude Code's `Bash`, `PowerShell` and `Monitor` tools and the shell tools of Codex and Antigravity, and checks Claude Code's `Read` and `Grep` and Antigravity's `read_file` against the protected files. Symbolic links are followed, and a linked worktree counts as part of its repository's zone wherever it is. Rules come only from `policies/safety.yaml` and `policies/trust-zones.yaml`.
 
 It is defence in depth, not a boundary:
 
@@ -68,7 +68,9 @@ It is defence in depth, not a boundary:
 
 ## Memory
 
-`arei-memory` indexes Claude Code project memories, AREI global notes and per-repository handoff files. A hub's zone comes from the registered project whose path matches it, else the longest matching zone path, else `unclassified`. Visibility is decided from the real working directory; `--cwd` can only narrow it. Each zone has its own index file and only visible zones are opened, so a query never loads text from a zone it cannot see.
+`arei-memory` indexes Claude Code project memories, AREI global notes and per-repository handoff files. A hub's zone comes from the registered project whose path matches it, else the longest matching zone path, else `unclassified`. Visibility is decided from the real working directory; `--cwd` can only narrow it. Each zone has its own index file and only visible zones are opened, so a query never loads text from a zone it cannot see. Where the index folder cannot be written, as in a sandboxed agent, the index is built in memory for that one command.
+
+Handoffs go to `.arei/HANDOFF.md` in the repository's main checkout. When that file exceeds 16 kB, `arei-memory handoff` keeps its last five entries and moves the older ones to `.arei/archive/`, a folder that ignores itself in Git. A log that Git tracks is only ever added to.
 
 This is an application-level filter. Any process running as you can read every memory file directly. Within a zone, memories of all projects are visible to each other.
 

@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Start with `arei doctor` (add `--json` for machine-readable output). It never prints credential values.
+Start with `arei doctor`. It prints what needs attention; `--verbose` lists every check and `--json` is machine-readable. It never prints credential values.
 
 ## Exit codes
 
@@ -31,6 +31,10 @@ Start with `arei doctor` (add `--json` for machine-readable output). It never pr
 **The hook does not block anything.** `arei hooks status` shows whether it is installed in each client; `arei hooks test` runs it. A malformed policy makes the hook allow everything and print a diagnostic; `arei validate` reports the cause.
 
 **An update did not change anything.** Use the install script, or pass `--reinstall` to `uv tool install`: uv reuses cached wheels when the version number is unchanged.
+
+**`.arei/HANDOFF.md` lost its older entries.** They are in `.arei/archive/handoffs.md`, and `arei-memory search` and `read` still find them.
+
+**A session starts with too many tokens.** `arei context PATH` shows where they come from. Move servers and skills out of the global profile into project profiles, and shorten skill descriptions.
 
 **A worktree has no project configuration.** Only the registered checkout is configured unless the project has `worktrees: all`.
 

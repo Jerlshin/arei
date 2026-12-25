@@ -42,6 +42,7 @@ arei plan                          # what would change, per file and per entry (
 arei apply                         # snapshot, write, journal, receipt
 arei doctor                        # health and security posture
 arei probe                         # speak MCP to every server: reachable, authorised, healthy
+arei context                       # what every session in this folder starts with, in tokens
 ```
 
 Per-project capabilities:
@@ -64,6 +65,7 @@ Upgrading from AREI v2? `arei migrate --dry-run`, then `arei migrate` — see [I
 | **Rollback that respects later edits** | `arei rollback` reverts only AREI-owned entries and keeps changes made since; `--exact` restores whole files byte-for-byte and refuses when that would discard later work. |
 | **Scoped credentials** | User-level files get values (owner-only). Project folders get references; files tracked by Git are never written; AREI-managed files are excluded from Git automatically. |
 | **Verification, not assumptions** | `arei probe` performs the MCP handshake, paginated `tools/list` and optional tool calls against each server with the real credentials. `arei hooks test` runs the installed hook. |
+| **Small sessions** | `arei context` estimates, per client, the tokens a session starts with: rules, instruction files, skills, MCP servers. Move what is not needed everywhere into a project profile. `arei-memory brief` tells an agent where a project stands in about a thousand tokens at most, instead of it reading whole logs. |
 | **Fail-closed restricted work** | Restricted projects get no capabilities; `arei run` refuses to launch them (exit 6) unless a configured isolation backend verifies. |
 
 ## Commands
@@ -77,9 +79,10 @@ Upgrading from AREI v2? `arei migrate --dry-run`, then `arei migrate` — see [I
 | `secrets` | List, set or unset vault entries (values never printed) |
 | `hooks`, `rules`, `skills` | Accident-guard hook status and self-test, shared rules links, skill mirrors |
 | `doctor`, `probe`, `eval` | Health and security checks, direct MCP checks, your own evaluation scripts |
+| `context` | Estimate the tokens every session in a folder starts with, per client |
 | `run` | Launch a command under the zone policy (restricted work fails closed) |
 | `uninstall` | Remove everything AREI owns from client files |
-| `arei-memory` | Zone-scoped memory `list`, `search`, `read`, `handoff` |
+| `arei-memory` | Zone-scoped memory: `brief` (start here), `search`, `read`, `list`, `handoff` |
 
 Exit codes: `0` ok · `1` unexpected error or failed doctor check · `2` invalid input · `3` denied by policy · `4` conflict · `5` missing dependency · `6` unsupported · `7` recovery required · `8` drift detected.
 

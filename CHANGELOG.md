@@ -5,14 +5,33 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Changed
+- The accident-guard hook adds about 9 ms to the start of Python instead of about 48 ms: it imports less and keeps the parsed policy in `state/policy-cache.json`. `arei status` and `arei doctor` take about a third of the time they did, and `arei probe` runs servers side by side.
+- `arei project add` on a registered project adds the given profiles instead of replacing the existing ones; `--replace` does the latter. `arei project remove` also takes a path, and `--profile NAME` to detach one profile. Both keep the comments and layout of `projects.yaml`.
+- `arei doctor` prints only what needs attention, with a count of the checks that passed; `--verbose` prints all.
+- `arei apply` also creates missing links to the shared rules file, and `arei plan` and `arei status` report them.
+- `arei-memory search` finds other forms of a word (`hook`, `hooks`, `hooked`), then words that start with it, then notes with only some of the words, and says so. It returns single handoff entries, ten results by default, and shorter hub names. `list` says what each note is about, and `read` cuts files above 24,000 characters unless `--all` is given.
+- `arei-memory handoff` keeps the last five entries once `.arei/HANDOFF.md` exceeds 16 kB and moves older ones to `.arei/archive/`, which Git ignores. A log that Git tracks is only added to. From a linked worktree the entry goes to the main checkout.
 - The accident guard parses shell commands instead of matching regular expressions against them. Rules in `policies/safety.yaml` can now use `check:` (`recursive_delete`, `force_push`, `secret_read`, `vault_decrypt`). Quoted text, comments, search patterns and here-documents no longer trigger a deny, and spellings the old patterns missed are caught (`rm -rf ~/`, `rm -fr /`, `rm -r -f ~`, `rm -rf "$HOME"`, `git push origin +main`, `base64` of a key). Existing `regex` rules keep working; copy the bundled `safety.yaml` to adopt the checks. Upgrade before editing the policy: 3.0.0 reads a `check` rule as an empty pattern and denies every command.
 - The Claude Code hook matcher now includes `Read` and `Grep`, and the Antigravity one `read_file`. `arei apply` widens a matcher AREI wrote earlier and leaves a customised one alone.
 
 ### Added
+- `arei context [PATH]` estimates, per client, the tokens every session in a folder starts with, and what the MCP tool definitions add when they are used.
+- `arei-memory brief`: the last handoff, the resume note and the list of notes of the current project, in about a thousand tokens at most.
+- `arei doctor` warns about credential files that the guard does not protect, and about a rules file that some sessions load twice. `arei validate` warns when a zone blocks a server that the global profile gives to every session.
+- The guard covers Claude Code's `Monitor` tool and here-strings, and follows symbolic links to protected folders.
 - Profile `skills:` lists now work: a skill named by a non-global profile is linked from `library_dir` into each project using that profile, and removed when it is detached.
 - Bundled project-scoped `gitlab` profile and `gitlab` MCP server template (`https://gitlab.com/api/v4/mcp`, OAuth), kept out of `core` so it is attached only to projects that use GitLab (`arei project add PATH --profile gitlab`).
 
 ### Fixed
+- The guard could take minutes, or fail and let the command through, on long or deeply nested input such as `((((…`. Its parser is now linear.
+- Removing AREI's hook from a group shared with another hook removed that one too.
+- `arei rollback` and `arei recover` refused a snapshot that touched a project which had since been removed from `projects.yaml`.
+- Client files with unpaired surrogate escapes (cut-off emoji in Claude Code's history) crashed `arei plan`.
+- A linked worktree outside its zone's folder (Codex keeps them under `~/.codex/worktrees`) was not covered by the zone's command blocks, by `arei run` or by its project's memories.
+- For a submodule, or a repository with a separate Git directory, Claude Code's project servers were registered under a path inside `.git`.
+- `arei-memory` crashed in a sandbox that cannot write the index, did not accept hub names that start with a dash, and listed the notes of any folder with the same name (such as `Code`).
+- A project registered at the home directory claimed every folder below it that belongs to no other project.
+- Errors of the operating system end in one line instead of a traceback, and `arei … | head` no longer reports a broken pipe.
 - `arei hooks status` and `arei doctor` reported the guard installed although Antigravity rejected `hooks.json` because of another hook's malformed entry, which stops every hook in the file.
 - `rules_targets()` no longer dereferences leaf symlinks when deduplicating targets, so `arei rules status`, `arei doctor`, and `arei uninstall` see every linked client rules file on macOS and Linux instead of collapsing them to one.
 - Windows: the accident-guard hook never ran in Claude Code. AREI wrote its command as `C:\Users\you\.local\bin\arei-safety-hook.exe`, and Claude Code runs hook commands with Git Bash, which strips unquoted backslashes (`C:Usersyou...: command not found`, exit 127). Hook commands are now written with forward slashes, and double-quoted with POSIX-safe escaping when the path contains whitespace or shell metacharacters. `arei apply` repairs broken existing Claude Code and Antigravity hook entries (leaving Codex untouched to preserve hook trust), and `arei status`, `arei hooks status` and `arei doctor` report them.

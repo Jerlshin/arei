@@ -52,7 +52,9 @@ arei project list
 arei apply
 ```
 
-Options are stored in `projects.yaml` (see [Configuration](configuration.md#projectsyaml)). `arei project remove <id>` followed by `arei apply` removes the project's entries from every client.
+`project add` on a registered project adds profiles to it; `--replace` makes the given ones the only ones. `arei project remove <id or path>` removes the project, or with `--profile NAME` only that profile; the next `arei apply` removes the entries from every client. Everything is stored in `projects.yaml` (see [Configuration](configuration.md#projectsyaml)).
+
+`arei context ~/research/paper` shows what a session there starts with. Keep the global profile small and attach the rest to the projects that need it.
 
 ## Migrating from AREI v2
 
