@@ -242,3 +242,71 @@ def test_windows_home_and_zone_variants_are_denied(policy, monkeypatch):
         msys_work = f"/{work_posix[0].lower()}{work_posix[2:]}"
         assert sh.decide(r"C:\Tools\GPU-RUN.EXE train.py", msys_work, rules, blocks)
     assert sh.decide(r"cat ~\.config\sops\age\keys.txt", str(policy.home), rules, blocks)
+
+
+# --------------------------------------------------------------------------- start-up cost and the policy cache
+
+
+def _age(policy, seconds=60):
+    """Make the policy files look settled: the hook does not cache files that have just changed."""
+    for name in ("safety.yaml", "trust-zones.yaml"):
+        f = policy.arei / "policies" / name
+        t = f.stat().st_mtime - seconds
+        os.utime(f, (t, t))
+
+
+def _cache(policy):
+    return policy.arei / "state" / sh.CACHE_FILE
+
+
+def test_policy_is_parsed_once_and_reread_after_an_edit(policy):
+    _age(policy)
+    assert deny(policy, "gpu-run x", policy.home / "work/repo")
+    saved = json.loads(_cache(policy).read_text(encoding="utf-8"))
+    if not IS_WINDOWS:
+        assert _cache(policy).stat().st_mode & 0o777 == 0o600
+    # The copy is really used: change it without touching the YAML.
+    saved["zones"]["zones"]["employer"]["blocked_commands"] = ["only-in-the-cache"]
+    _cache(policy).write_text(json.dumps(saved), encoding="utf-8")
+    assert deny(policy, "only-in-the-cache x", policy.home / "work/repo")
+    # An edit of either file is seen by the very next call.
+    policy.edit_yaml("policies/trust-zones.yaml", lambda d: d["zones"]["employer"].update(blocked_commands=["fresh"]))
+    assert deny(policy, "fresh x", policy.home / "work/repo")
+    assert deny(policy, "only-in-the-cache x", policy.home / "work/repo") is None
+
+
+@pytest.mark.parametrize("content", ["", "{", "[]", "null", '{"stamp": 1}', '{"stamp": [1]}'])
+def test_a_damaged_cache_is_ignored_and_replaced(policy, content):
+    _age(policy)
+    _cache(policy).write_text(content, encoding="utf-8")
+    assert deny(policy, "rm -rf ~")
+    assert json.loads(_cache(policy).read_text(encoding="utf-8"))["safety"]["catastrophic_denies"]
+
+
+def test_just_edited_policy_is_not_cached(policy):
+    policy.edit_yaml("policies/safety.yaml", lambda d: d)
+    assert deny(policy, "rm -rf ~")
+    assert not _cache(policy).exists()
+
+
+def test_missing_state_directory_is_not_created(policy):
+    import shutil
+
+    shutil.rmtree(policy.arei / "state")
+    _age(policy)
+    assert deny(policy, "rm -rf ~")
+    assert not (policy.arei / "state").exists()
+
+
+def test_hook_does_not_load_slow_modules(policy):
+    """Agents wait for this process before every command, so an innocent-looking import is a regression."""
+    _age(policy)
+    deny(policy, "ls")
+    code = ("import sys, json, re, fnmatch; before = set(sys.modules)\n"
+            "import arei.safety_hook as h; h.run(sys.stdin.read())\n"
+            "print(sorted(m for m in set(sys.modules) - before if m.split('.')[0] in "
+            "('dataclasses', 'inspect', 'pathlib', 'subprocess', 'shutil', 'typing', 'yaml', 'jsonschema', 'tomlkit')))")
+    env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "cd src && git status | head"}, "cwd": str(policy.home)})
+    p = subprocess.run([sys.executable, "-c", code], input=payload, capture_output=True, text=True, env=env, timeout=30)
+    assert p.returncode == 0 and p.stdout.strip() == "[]", p.stdout + p.stderr

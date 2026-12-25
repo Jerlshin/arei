@@ -7,35 +7,40 @@ patterns, commit messages, here-documents) never triggers a check.
 Limits, by construction: a command string cannot show what a script, an
 interpreter one-liner, an alias or a remote host will do, and a value that only
 exists at run time (``rm -rf "$DIR"``) is not guessed at.
+
+Every tool call of every agent imports this module once, so it stays clear of
+``dataclasses``, ``pathlib`` and other modules that take milliseconds to load.
 """
 
 from __future__ import annotations
 
-import fnmatch
-import glob
 import itertools
+import os
 import posixpath
 import re
-from dataclasses import dataclass, field
-from pathlib import Path
+from fnmatch import fnmatchcase
 
 from . import paths
-from .shellparse import Command, Value, braces, expand, parse
+from .shellparse import Command, Value, braces, expand, mask, parse
 
 CHECKS = ("recursive_delete", "force_push", "secret_read", "vault_decrypt")
 _MAX_DEPTH = 6
 
 
-@dataclass(frozen=True)
 class Rule:
-    id: str
-    description: str
-    regex: re.Pattern[str] | None = None  # matched against the raw command text
-    check: str | None = None
-    paths: tuple[str, ...] = ()
-    dirs: tuple[str, ...] = ()
-    exclude: tuple[str, ...] = ()
-    branches: tuple[str, ...] = ("main", "master")
+    __slots__ = ("id", "description", "regex", "check", "paths", "dirs", "exclude", "branches")
+
+    def __init__(self, id: str, description: str, *, regex: re.Pattern[str] | None = None, check: str | None = None,
+                 paths: tuple[str, ...] = (), dirs: tuple[str, ...] = (), exclude: tuple[str, ...] = (),
+                 branches: tuple[str, ...] = ("main", "master")):
+        self.id = id
+        self.description = description
+        self.regex = regex  # matched against the raw command text
+        self.check = check
+        self.paths = paths
+        self.dirs = dirs
+        self.exclude = exclude
+        self.branches = branches
 
 
 # --------------------------------------------------------------------------- paths
@@ -83,7 +88,7 @@ def _glob_covers(pattern: str, target: str) -> bool:
     if len(a) != len(b):
         return False
     return all(
-        x == y or (not (y.startswith(".") and not x.startswith(".")) and fnmatch.fnmatchcase(y, x))
+        x == y or (not (y.startswith(".") and not x.startswith(".")) and fnmatchcase(y, x))
         for x, y in zip(a, b, strict=True)
     )
 
@@ -95,27 +100,31 @@ def _within(child: str, parent: str) -> bool:
 # --------------------------------------------------------------------------- invocation
 
 
-@dataclass
 class Invocation:
-    name: str  # program basename ("" for a bare redirection)
-    args: list[Value]
-    cwd: str | None
-    inputs: list[Value] = field(default_factory=list)  # files redirected into stdin
-    expanded: bool = False  # operands came from find/xargs, so a directory means its contents
+    __slots__ = ("name", "args", "cwd", "inputs", "expanded")
+
+    def __init__(self, name: str, args: list[Value], cwd: str | None, inputs: list[Value] | None = None, expanded: bool = False):
+        self.name = name  # program basename ("" for a bare redirection)
+        self.args = args
+        self.cwd = cwd
+        self.inputs = inputs or []  # files redirected into stdin
+        self.expanded = expanded  # operands came from find/xargs, so a directory means its contents
 
 
-@dataclass
 class Context:
-    rules: list[Rule]
-    blocks: list  # (zone path prefixes, zone name, blocked command names)
-    home: str
-    session_cwd: str
-    powershell: bool = False
-    variables: dict[tuple[int, ...], dict[str, str | None]] = field(default_factory=dict)
-    cwds: dict[tuple[int, ...], str | None] = field(default_factory=dict)
-    stacks: dict[tuple[int, ...], list[str | None]] = field(default_factory=dict)
-    branches: dict[str, str | None] = field(default_factory=dict)  # by git directory
-    serial: itertools.count = field(default_factory=lambda: itertools.count(1))
+    __slots__ = ("rules", "blocks", "home", "session_cwd", "powershell", "variables", "cwds", "stacks", "branches", "serial")
+
+    def __init__(self, rules: list[Rule], blocks: list, home: str, session_cwd: str, powershell: bool = False):
+        self.rules = rules
+        self.blocks = blocks  # (zone path prefixes, zone name, blocked command names)
+        self.home = home
+        self.session_cwd = session_cwd
+        self.powershell = powershell
+        self.variables: dict[tuple[int, ...], dict[str, str | None]] = {}  # these three by subshell scope
+        self.cwds: dict[tuple[int, ...], str | None] = {}
+        self.stacks: dict[tuple[int, ...], list[str | None]] = {}
+        self.branches: dict[str, str | None] = {}  # by git directory
+        self.serial = itertools.count(1)
 
     def lookup(self, table: dict, scope: tuple[int, ...]):
         for n in range(len(scope), -1, -1):
@@ -132,7 +141,16 @@ def _program(value: str) -> str:
 
 
 _KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "fi", "done", "esac", "coproc"}
-_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$", re.DOTALL)
+
+
+def _assignment(text: str) -> tuple[str, bool, str] | None:
+    """(name, whether it appends, value) of ``NAME=value`` or ``NAME+=value``."""
+    name, equals, value = text.partition("=")
+    append = name.endswith("+")
+    if append:
+        name = name[:-1]
+    return (name, append, value) if equals and name.isascii() and name.isidentifier() else None
+
 
 # wrapper -> (options that take a value, number of leading operands before the command)
 _WRAPPERS: dict[str, tuple[set[str], int]] = {
@@ -190,7 +208,7 @@ def _unwrap(args: list[Value]) -> tuple[list[Value], bool, list[Value]]:
             args = _strip_options(args[1:], with_value)[operands:]
             while name == "time" and args and args[0].text in _KEYWORDS:  # `time { ...`
                 args = args[1:]
-            while args and _ASSIGN.match(args[0].text):
+            while args and _assignment(args[0].text):
                 env.append(args[0])
                 args = args[1:]
         elif name in ("uv", "poetry", "pipenv", "conda", "pipx") and len(args) > 1 and args[1].text == "run":
@@ -199,7 +217,7 @@ def _unwrap(args: list[Value]) -> tuple[list[Value], bool, list[Value]]:
             args = _strip_options(args[3:], _RUNNER_OPTIONS)
         elif name == "uvx":
             args = _strip_options(args[1:], _RUNNER_OPTIONS)
-        elif re.fullmatch(r"python[\d.]*", name) and len(args) > 2 and args[1].text == "-m":
+        elif name.startswith("python") and not name[6:].strip("0123456789.") and len(args) > 2 and args[1].text == "-m":
             args = args[2:]
         else:
             break
@@ -300,8 +318,8 @@ def _substituter(ctx: Context, scope: tuple[int, ...]):
 def _assign(ctx: Context, scope: tuple[int, ...], words: list[Value]) -> None:
     table = ctx.variables.setdefault(scope, {})
     for word in words:
-        if m := _ASSIGN.match(word.text):
-            name, append, value = m.groups()
+        if m := _assignment(word.text):
+            name, append, value = m
             old = _variables(ctx, scope).get(name) if append else ""
             # None means "set to something unknown": the old value must not show through.
             table[name] = old + value if word.resolved and old is not None else None
@@ -325,7 +343,7 @@ def _command(cmd: Command, ctx: Context, scope: tuple[int, ...], depth: int) -> 
     if args and args[0].text in ("for", "case", "select", "function"):
         args = []  # a header: its words are data, the body follows as separate commands
     assigned: list[Value] = []
-    while args and _ASSIGN.match(args[0].text):
+    while args and _assignment(args[0].text):
         assigned.append(args[0])
         args = args[1:]
     if assigned and not args:
@@ -368,6 +386,8 @@ def _command(cmd: Command, ctx: Context, scope: tuple[int, ...], depth: int) -> 
             starts, expression = _find_parts(source[1:])
             if not _narrowed(expression):
                 rest, expanded = [*rest, *starts], True
+    elif via_xargs:
+        rest = [*rest, *(Value(mask(word), True) for text in _stdin_texts(cmd, ctx, scope) for word in text.split())]
     if name == "git":
         _track_branch(ctx, cwd, rest)
 
@@ -375,6 +395,14 @@ def _command(cmd: Command, ctx: Context, scope: tuple[int, ...], depth: int) -> 
     inputs = [expand(w, variables, ctx.home, _substituter(ctx, scope)) for op, w in cmd.redirects if op in ("<", "<>")]
     inv = Invocation(name, rest, cwd, inputs, expanded)
     return _nested(inv, cmd, ctx, scope, depth, [*assigned, *env]) or _check(inv, ctx)
+
+
+def _stdin_texts(cmd: Command, ctx: Context, scope: tuple[int, ...]) -> list[str]:
+    """What here-documents and here-strings feed to the command."""
+    if not cmd.stdin_words:
+        return cmd.stdin_data
+    variables = _variables(ctx, scope)
+    return [*cmd.stdin_data, *(expand(w, variables, ctx.home, _substituter(ctx, scope)).text for w in cmd.stdin_words)]
 
 
 def _nested(inv: Invocation, cmd: Command, ctx: Context, scope: tuple[int, ...], depth: int,
@@ -386,12 +414,12 @@ def _nested(inv: Invocation, cmd: Command, ctx: Context, scope: tuple[int, ...],
         if script is not None:
             scripts.append(script)
         elif from_stdin:
-            scripts.extend(cmd.stdin_data)
+            scripts.extend(_stdin_texts(cmd, ctx, scope))
             if cmd.piped_from:
                 source = _values(cmd.piped_from, ctx, scope)
                 if source and _program(source[0].text) in ("echo", "printf"):
                     scripts.append(" ".join(a.text for a in source[1:]))
-                scripts.extend(cmd.piped_from.stdin_data)
+                scripts.extend(_stdin_texts(cmd.piped_from, ctx, scope))
     elif inv.name == "trap" and len(inv.args) > 1 and not inv.args[0].text.startswith("-"):
         scripts.append(inv.args[0].text)
     elif inv.name == "eval":  # runs in the current shell, so its cd and variables persist
@@ -618,21 +646,24 @@ def _git_command(args: list[Value], cwd: str | None) -> tuple[int, str | None]:
     return i, cwd
 
 
-def _git_dir(cwd: str | None) -> Path | None:
+def _read(path: str) -> str:
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def _git_dir(cwd: str | None) -> str | None:
     """The repository's git directory: no subprocess, works in linked worktrees."""
-    if not cwd:
-        return None
-    d = Path(cwd)
-    for folder in (d, *d.parents):
-        dot = folder / ".git"
+    folder, child = cwd, None
+    while folder and folder != child:
+        dot = os.path.join(folder, ".git")
         try:
-            if dot.is_file():
-                gitdir = Path(dot.read_text(encoding="utf-8").partition(":")[2].strip())
-                dot = gitdir if gitdir.is_absolute() else folder / gitdir
-            if (dot / "HEAD").is_file():
+            if os.path.isfile(dot):  # a linked worktree or a submodule
+                dot = os.path.join(folder, _read(dot).partition(":")[2].strip())
+            if os.path.isfile(os.path.join(dot, "HEAD")):
                 return dot
         except OSError:
             return None
+        folder, child = os.path.dirname(folder), folder
     return None
 
 
@@ -641,10 +672,10 @@ def _branch(ctx: Context, cwd: str | None) -> str | None:
     gitdir = _git_dir(cwd)
     if gitdir is None:
         return None
-    if str(gitdir) in ctx.branches:
-        return ctx.branches[str(gitdir)]
+    if gitdir in ctx.branches:
+        return ctx.branches[gitdir]
     try:
-        head = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
+        head = _read(os.path.join(gitdir, "HEAD")).strip()
     except OSError:
         return None
     return head.removeprefix("ref: refs/heads/") if head.startswith("ref: ") else None
@@ -671,12 +702,12 @@ def _track_branch(ctx: Context, cwd: str | None, args: list[Value]) -> None:
         return
     else:
         target = positional[0]
-        if args[i].text == "checkout" and target.resolved and (path := absolute(target.text, cwd)) and Path(path).exists():
+        if args[i].text == "checkout" and target.resolved and (path := absolute(target.text, cwd)) and os.path.exists(path):
             return  # a file, not a branch
         branch = None if not target.resolved or target.text == "-" else target.text
         if branch and ("-t" in words or "--track" in words):
             branch = branch.partition("/")[2] or branch
-    ctx.branches[str(gitdir)] = branch
+    ctx.branches[gitdir] = branch
 
 
 def _force_push(inv: Invocation, rule: Rule, ctx: Context) -> str | None:
@@ -739,7 +770,7 @@ def _force_push(inv: Invocation, rule: Rule, ctx: Context) -> str | None:
         if dst.startswith("refs/") and not dst.startswith("refs/heads/"):
             continue
         dst = dst.removeprefix("refs/heads/")
-        if any(fnmatch.fnmatchcase(b, dst) for b in rule.branches):
+        if any(fnmatchcase(b, dst) for b in rule.branches):
             return f"{'deleting' if deleting else 'force-pushing'} '{dst}'"
     return None
 
@@ -892,6 +923,8 @@ def _recurses(inv: Invocation) -> bool:
 
 
 def _existing(patterns: tuple[str, ...]) -> list[str]:
+    import glob
+
     return [norm(m) for p in patterns for m in glob.glob(p, include_hidden=False)]
 
 
@@ -899,7 +932,7 @@ def secret_match(path: str, masked: str, rule: Rule, *, recursive: bool = False)
     """Would reading ``path`` (normalised, absolute) expose a protected file?"""
 
     def excluded(p: str) -> bool:
-        return any(fnmatch.fnmatchcase(p.rsplit("/", 1)[-1], e) for e in rule.exclude)
+        return any(fnmatchcase(p.rsplit("/", 1)[-1], e) for e in rule.exclude)
 
     if _has_glob(masked):
         if any(_glob_covers(path, found) and not excluded(found) for found in _existing(rule.paths)):

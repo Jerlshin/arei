@@ -17,6 +17,11 @@ policy produce an *allow* with a diagnostic on stderr, because a broken guard
 must not stop all agent work. ``arei doctor`` and ``arei hooks test`` report
 such states.
 
+Speed: a new process runs this before every shell command and file read of every
+agent, so start-up time is what matters. The hook imports as little as possible
+and keeps the parsed policy files as JSON in ``state/policy-cache.json``, which
+is used only while both files are unchanged.
+
 Output contract (unchanged since v2):
 * Claude Code / Codex: empty stdout to allow; ``hookSpecificOutput`` JSON with
   ``permissionDecision: deny`` to deny. Exit status 0 in both cases.
@@ -25,35 +30,32 @@ Output contract (unchanged since v2):
 
 from __future__ import annotations
 
-import contextlib
 import json
+import os
 import re
-import shlex
 import sys
-from pathlib import Path
 
-from . import guards
+from . import guards, paths
 
-SHELL_TOOLS = {"Bash", "PowerShell", "shell_command", "exec_command", "shell", "local_shell"}
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from pathlib import Path
+
+SHELL_TOOLS = {"Bash", "PowerShell", "Monitor", "shell_command", "exec_command", "shell", "local_shell"}
 FILE_TOOLS = {"Read", "Grep", "NotebookRead"}
+CACHE_FILE = "policy-cache.json"
+_CACHE_FORMAT = 1
+_SETTLED_NS = 2_000_000_000  # younger files may change again within one timestamp tick
 
 
 class _PolicyError(Exception):
     pass
 
 
-def _home() -> str:
-    from .paths import real_home
-
-    return str(real_home())
-
-
 def _home_regex() -> str:
     """Regex matching the real home directory in native and shell-translated forms."""
-    from .paths import IS_WINDOWS
-
-    raw = _home()
-    if not IS_WINDOWS:
+    raw = paths.home_str()
+    if not paths.IS_WINDOWS:
         return re.escape(raw)
     variants = [raw]
     posix = raw.replace("\\", "/")
@@ -66,15 +68,14 @@ def _home_regex() -> str:
     return "(?i:" + "|".join(re.escape(v) for v in variants) + ")"
 
 
-def compile_rules(safety: dict, root: Path | None = None) -> list[guards.Rule]:
+def compile_rules(safety: dict, root: Path | str | None = None) -> list[guards.Rule]:
     """Load ``catastrophic_denies``. A rule has either ``check`` (structured, sees
     what a command does) or ``regex`` (matched against the raw text, quotes and
     all). ``${HOME}`` and ``${AREI_HOME}`` expand in both."""
     from .errors import ValidationError
-    from .paths import config_dir
 
-    home = _home()
-    arei_home = str(root or config_dir())
+    home = paths.home_str()
+    arei_home = str(root or paths.config_dir_str())
 
     def path(value: str) -> str:
         return str(value).replace("${HOME}", home).replace("${AREI_HOME}", arei_home)
@@ -105,27 +106,71 @@ def compile_rules(safety: dict, root: Path | None = None) -> list[guards.Rule]:
 
 
 def _zone_blocks(zones_doc: dict) -> list[tuple[list[str], str, list[str]]]:
-    from .paths import canonical
-
     out = []
     for name, z in (zones_doc.get("zones") or {}).items():
         cmds = list(z.get("blocked_commands") or [])
         if cmds:
-            out.append(([str(canonical(p)) for p in z.get("paths") or []], name, cmds))
+            out.append(([paths.canonical_str(p) for p in z.get("paths") or []], name, cmds))
     return out
 
 
-def load_policy(root: Path | None = None):
-    import yaml  # deferred: keeps the no-policy path cheap
+def _stamp(path: str) -> list[int]:
+    st = os.stat(path)
+    return [st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino]
 
-    from .paths import config_dir
 
-    root = root or config_dir()
+def _policy_documents(root: str) -> tuple[dict, dict]:
+    """``safety.yaml`` and ``trust-zones.yaml``, parsed. Loading PyYAML and parsing
+    them takes longer than everything else the hook does, so the result is cached."""
+    files = [os.path.join(root, "policies", name) for name in ("safety.yaml", "trust-zones.yaml")]
+    cache = os.path.join(root, "state", CACHE_FILE)
     try:
-        safety = yaml.safe_load((root / "policies" / "safety.yaml").read_text(encoding="utf-8-sig")) or {}
-        zones = yaml.safe_load((root / "policies" / "trust-zones.yaml").read_text(encoding="utf-8-sig")) or {}
-    except (OSError, yaml.YAMLError) as exc:
+        # Taken before reading: an edit in between changes the stamp of the next call.
+        stamp = [_CACHE_FORMAT, *map(_stamp, files)]
+    except OSError as exc:
         raise _PolicyError(f"cannot read policy: {type(exc).__name__}") from None
+    try:
+        with open(cache, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        if saved["stamp"] == stamp:
+            return saved["safety"], saved["zones"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    import yaml
+
+    docs = []
+    try:
+        for path in files:
+            with open(path, encoding="utf-8-sig") as fh:
+                docs.append(yaml.safe_load(fh) or {})
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise _PolicyError(f"cannot read policy: {type(exc).__name__}") from None
+    _save_cache(cache, stamp, docs)
+    return docs[0], docs[1]
+
+
+def _save_cache(cache: str, stamp: list, docs: list[dict]) -> None:
+    """Best effort: without a cache the hook is slower, not different."""
+    import time
+
+    if time.time_ns() - max(stamp[1][0], stamp[2][0]) < _SETTLED_NS:
+        return
+    tmp = f"{cache}.{os.getpid()}.tmp"
+    try:
+        text = json.dumps({"stamp": stamp, "safety": docs[0], "zones": docs[1]})
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, cache)
+    except (OSError, TypeError, ValueError):  # no state directory, or a value JSON cannot hold
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def load_policy(root: Path | None = None):
+    root = str(root or paths.config_dir_str())
+    safety, zones = _policy_documents(root)
     rules = compile_rules(safety, root)
     blocks = _zone_blocks(zones) if safety.get("zone_command_blocks", True) else []
     return rules, blocks
@@ -156,30 +201,30 @@ def extract(payload: dict) -> tuple[bool, str, str] | None:
             ti = payload.get("tool_input") or {}
             if isinstance(ti, dict):
                 raw = ti.get("command") if ti.get("command") is not None else ti.get("cmd")
-                cmd = shlex.join(map(str, raw)) if isinstance(raw, list) else str(raw or "")
+                if isinstance(raw, list):
+                    import shlex
+
+                    raw = shlex.join(map(str, raw))
+                cmd = str(raw or "")
                 cwd = str(ti.get("workdir") or cwd)
         return False, cmd, cwd
     return None
 
 
 def _normalize_cwd(cwd: str) -> str:
-    from .paths import IS_WINDOWS, canonical
-
-    if IS_WINDOWS:
+    if paths.IS_WINDOWS:
         m = re.match(r"^/([A-Za-z])(/.*|$)", cwd)
-        if m and not Path(cwd).exists():
+        if m and not os.path.exists(cwd):
             converted = f"{m.group(1).upper()}:{m.group(2) or '/'}"
-            if Path(f"{m.group(1).upper()}:/").exists():
+            if os.path.exists(f"{m.group(1).upper()}:/"):
                 cwd = converted
-    return str(canonical(cwd))
+    return paths.canonical_str(cwd)
 
 
 def decide(command: str, cwd: str, rules, blocks, *, powershell: bool = False) -> str | None:
     """Return a deny reason, or None to allow."""
-    from .paths import config_dir
-
-    return guards.decide(command, _normalize_cwd(cwd) if cwd else "", rules, blocks, home=_home(), powershell=powershell,
-                         env={"AREI_HOME": str(config_dir())})
+    return guards.decide(command, _normalize_cwd(cwd) if cwd else "", rules, blocks, home=paths.home_str(), powershell=powershell,
+                         env={"AREI_HOME": paths.config_dir_str()})
 
 
 def decide_file(tool: str, tool_input: dict, cwd: str, rules) -> str | None:
@@ -188,7 +233,7 @@ def decide_file(tool: str, tool_input: dict, cwd: str, rules) -> str | None:
     if not target:
         return None
     if target.startswith("~"):
-        target = _home() + target[1:]
+        target = paths.home_str() + target[1:]
     path = guards.absolute(target, _normalize_cwd(cwd) if cwd else None)
     for r in rules:
         if r.check == "secret_read" and path and guards.secret_match(path, "", r, recursive=tool == "Grep"):
@@ -264,19 +309,23 @@ def _read_stdin_utf8() -> str:
 
 
 def main() -> None:
-    from .paths import configure_stdio
-
-    configure_stdio()
+    """The hook process. Never returns: exits with status 0 whatever happens."""
+    paths.configure_stdio()
     try:
         raw = _read_stdin_utf8()
         is_agy, reason = run(raw)
         emit(is_agy, reason)
         sys.stdout.flush()
     except Exception as exc:  # noqa: BLE001 - a broken guard must never stop all agent work
-        with contextlib.suppress(OSError):
+        try:
             sys.stderr.write(f"arei-safety-hook: internal error ({type(exc).__name__}); allowing\n")
-            sys.stderr.flush()
-    sys.exit(0)
+        except OSError:
+            pass
+    try:
+        sys.stderr.flush()
+    except OSError:
+        pass
+    os._exit(0)  # everything is flushed; tearing the interpreter down would only add latency
 
 
 if __name__ == "__main__":

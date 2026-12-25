@@ -5,21 +5,25 @@ launchers (for example a wrapper that runs an agent with ``HOME`` pointing at a
 mirror directory) must not redirect AREI to a different configuration. Tests
 and alternative layouts set ``AREI_REAL_HOME`` explicitly instead of patching
 interpreter internals.
+
+The accident-guard hook imports this module in a fresh interpreter before every
+tool call. Modules that take milliseconds to load (``pathlib``, ``shutil``,
+``subprocess``) are therefore imported where they are used, and the ``*_str``
+functions give the hook plain strings.
 """
 
 from __future__ import annotations
 
 import os
 import re
-import shutil
-import subprocess
 import sys
-from pathlib import Path, PurePath
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from pathlib import Path, PurePath
 
 IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
-
-_PLACEHOLDER_RE = re.compile(r"\$\{(HOME|AREI_HOME)\}")
 
 
 def configure_stdio() -> None:
@@ -34,23 +38,35 @@ def configure_stdio() -> None:
                 pass
 
 
-def real_home() -> Path:
+def home_str() -> str:
     override = os.environ.get("AREI_REAL_HOME")
     if override:
-        return Path(override)
+        return os.path.normpath(override)
     if not IS_WINDOWS:
         try:
             import pwd
 
-            return Path(pwd.getpwuid(os.getuid()).pw_dir)
+            return pwd.getpwuid(os.getuid()).pw_dir
         except (ImportError, KeyError):
             pass
-    return Path.home()
+    return os.path.expanduser("~")
+
+
+def real_home() -> Path:
+    from pathlib import Path
+
+    return Path(home_str())
+
+
+def config_dir_str() -> str:
+    override = os.environ.get("AREI_HOME")
+    return os.path.normpath(override) if override else os.path.join(home_str(), ".arei")
 
 
 def config_dir() -> Path:
-    override = os.environ.get("AREI_HOME")
-    return Path(override) if override else real_home() / ".arei"
+    from pathlib import Path
+
+    return Path(config_dir_str())
 
 
 def platform_id() -> str:
@@ -62,7 +78,8 @@ def platform_id() -> str:
     if os.environ.get("WSL_DISTRO_NAME"):
         return "wsl"
     try:
-        release = Path("/proc/sys/kernel/osrelease").read_text(encoding="utf-8").lower()
+        with open("/proc/sys/kernel/osrelease", encoding="utf-8") as fh:
+            release = fh.read().lower()
     except OSError:
         release = ""
     return "wsl" if "microsoft" in release else "linux"
@@ -74,19 +91,18 @@ def expand_str(value: str) -> str:
     Other ``${VAR}`` tokens are left untouched: they are credential
     references resolved by the renderer, never by path expansion.
     """
-    home = str(real_home())
     if value == "~":
-        value = home
-    elif value.startswith("~/") or value.startswith("~\\"):
-        value = home + value[1:]
-
-    def _sub(match: re.Match[str]) -> str:
-        return home if match.group(1) == "HOME" else str(config_dir())
-
-    return _PLACEHOLDER_RE.sub(_sub, value)
+        return home_str()
+    if value.startswith(("~/", "~\\")):
+        value = home_str() + value[1:]
+    if "${HOME}" in value:
+        value = value.replace("${HOME}", home_str())
+    return value.replace("${AREI_HOME}", config_dir_str()) if "${AREI_HOME}" in value else value
 
 
 def expand_path(value: str | os.PathLike[str]) -> Path:
+    from pathlib import Path
+
     return Path(expand_str(os.fspath(value)))
 
 
@@ -108,12 +124,18 @@ def contract_str(value: str) -> str:
     return value
 
 
-def canonical(path: str | os.PathLike[str]) -> Path:
+def canonical_str(path: str | os.PathLike[str]) -> str:
     """Absolute, symlink-resolved path (does not require existence)."""
-    resolved = os.path.realpath(os.path.abspath(expand_path(path)))
+    resolved = os.path.realpath(os.path.abspath(expand_str(os.fspath(path))))
     if IS_WINDOWS and len(resolved) >= 2 and resolved[1] == ":":
         resolved = resolved[0].upper() + resolved[1:]
-    return Path(resolved)
+    return resolved
+
+
+def canonical(path: str | os.PathLike[str]) -> Path:
+    from pathlib import Path
+
+    return Path(canonical_str(path))
 
 
 def path_key(path: str | os.PathLike[str]) -> str:
@@ -132,6 +154,8 @@ def is_within(child: Path, parent: Path) -> bool:
 
 def find_executable(name: str) -> str | None:
     """Locate ``name`` on PATH plus the conventional user bin directory."""
+    import shutil
+
     if os.path.isabs(name) or os.sep in name or (os.altsep and os.altsep in name):
         candidate = expand_str(name)
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
@@ -147,9 +171,10 @@ def find_executable(name: str) -> str | None:
 
 
 _WINDOWS_LAUNCHER_SUFFIXES = (".exe", ".cmd", ".bat")
-_SAFE_UNQUOTED_RE = re.compile(r"^[A-Za-z0-9_./:-]+$")
-_WINDOWS_BACKSLASH_PATH_RE = re.compile(r"^(?:[A-Za-z]:\\|\\\\)")
-_UNQUOTED_POSIX_META_RE = re.compile(r"""['"()&;|<>$`*?\[\]!#{}]""")
+# Patterns stay strings: compiling them on import would cost every hook call.
+_SAFE_UNQUOTED = r"[A-Za-z0-9_./:-]+"
+_WINDOWS_BACKSLASH_PATH = r"(?:[A-Za-z]:\\|\\\\)"
+_UNQUOTED_POSIX_META = r"""['"()&;|<>$`*?\[\]!#{}]"""
 
 
 def _strip_exe_suffix(base: str) -> str:
@@ -206,7 +231,7 @@ def command_executable(command: str) -> str:
             i += 1
         return "".join(out)
     # Unquoted Windows backslash path (possibly containing spaces, without option flags)
-    if _WINDOWS_BACKSLASH_PATH_RE.match(c):
+    if re.match(_WINDOWS_BACKSLASH_PATH, c):
         parts = re.split(r"\s+(?=-)", c, maxsplit=1)
         return parts[0].strip()
     # Unquoted POSIX path with backslash-escaped spaces
@@ -257,7 +282,7 @@ def hook_command(executable: PurePath) -> str:
     are double-quoted with POSIX-safe escaping.
     """
     s = executable.as_posix()
-    if _SAFE_UNQUOTED_RE.fullmatch(s):
+    if re.fullmatch(_SAFE_UNQUOTED, s):
         return s
     escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
     return f'"{escaped}"'
@@ -265,7 +290,7 @@ def hook_command(executable: PurePath) -> str:
 
 def is_unquoted_windows_backslash_path(command: str) -> bool:
     """True if ``command`` starts with an unquoted backslash Windows path."""
-    return bool(_WINDOWS_BACKSLASH_PATH_RE.match(command.strip()))
+    return bool(re.match(_WINDOWS_BACKSLASH_PATH, command.strip()))
 
 
 def mangled_by_posix_shell(command: str) -> bool:
@@ -287,7 +312,7 @@ def mangled_by_posix_shell(command: str) -> bool:
     if _looks_like_unquoted_space_path(c):
         return True
     exe_token = re.split(r"(?<!\\)\s+", c, maxsplit=1)[0]
-    if _UNQUOTED_POSIX_META_RE.search(exe_token):
+    if re.search(_UNQUOTED_POSIX_META, exe_token):
         return True
     return False
 
@@ -309,6 +334,10 @@ def git_bash() -> str | None:
     standard Windows Git install locations. A bare ``bash`` from PATH is not
     used: on Windows it is often the WSL launcher, a different environment.
     """
+    import shutil
+    import subprocess
+    from pathlib import Path
+
     override = (os.environ.get("CLAUDE_CODE_GIT_BASH_PATH") or "").strip().strip('"')
     if override and os.path.isfile(override):
         return override

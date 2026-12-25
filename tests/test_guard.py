@@ -211,6 +211,12 @@ def test_codex_argv_and_workdir_and_antigravity_cwd(world):
     assert _hook(world, {"toolCall": {"name": "run_command", "args": {"CommandLine": "gpu-run x", "Cwd": work}}})
 
 
+def test_monitor_commands_are_checked_when_a_matcher_names_monitor(world):
+    assert _hook(world, {"tool_name": "Monitor", "tool_input": {"command": "rm -rf ~"}, "cwd": str(world.home)})
+    assert _hook(world, {"tool_name": "Monitor", "tool_input": {"command": "tail -f x.log"}, "cwd": str(world.home)}) is None
+    assert _hook(world, {"tool_name": "Monitor", "tool_input": {"url": "wss://x.invalid"}, "cwd": str(world.home)}) is None
+
+
 @posix_only
 def test_powershell_tool_recursive_delete(world):
     def ps(cmd):
@@ -229,7 +235,7 @@ def test_lexer_never_raises_or_hangs():
         text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 30)))
         parse(text)
         parse(text, windows=True)
-    for deep in ("$(" * 500, "(" * 500 + ")" * 500, '"$(' * 200, "`" * 301, "bash -c " * 50):
+    for deep in ("$(" * 500, "(" * 500 + ")" * 500, '"$(' * 200, "`" * 301, "bash -c " * 50, "a=(" * 3000):
         parse(deep)
 
 
@@ -306,11 +312,32 @@ def test_runner_option_values_are_not_programs(world, cmd):
 @pytest.mark.parametrize("cmd", [
     "a=$HOME$HOME; " + "a=$a$a; " * 60 + "rm -rf $a",
     "rm -rf /tmp/" + "{a,b}" * 1200,
-])
+    "((" * 20000,  # took minutes: every `((` rescanned the rest, and scopes grew with the nesting
+    "a (" * 4000 + ")" * 4000,
+    "$((" * 5000,
+    "a" * 20000 + "=~" * 20000,
+    "cat <<X > f\n" + "a line with $(date) and `y`\n" * 1000 + "X\n",
+], ids=lambda c: f"{c[:12]!r}x{len(c)}")
 def test_pathological_input_stays_fast(world, cmd):
     started = time.monotonic()
     verdict(world, cmd)
     assert time.monotonic() - started < 1.0
+
+
+@pytest.mark.parametrize("cmd", [
+    "xargs rm -rf <<< ~", 'xargs rm -rf <<< "$HOME"', 'bash <<< "rm -rf $HOME"', "D=~; bash <<< \"rm -rf $D\"",
+    f"xargs rm -rf <<'EOF'\n{'/'}\nEOF",
+])
+def test_here_strings_are_expanded_and_reach_xargs(world, cmd):
+    assert verdict(world, cmd, "code"), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat <<< ~", "xargs rm -rf <<< 'build dist'", "xargs rm -rf <<'EOF'\n~\nEOF",  # xargs does not expand `~`
+    "xargs rm -rf <<< '*'", "bash <<< 'echo \"rm -rf ~\"'", "grep x <<< 'rm -rf ~'",
+])
+def test_here_string_data_is_not_overread(world, cmd):
+    assert verdict(world, cmd, "code") is None, cmd
 
 
 @pytest.mark.parametrize("cmd, cwd", [
