@@ -27,10 +27,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, scoped_skills
 from .adapters import Locator, adapter_for, loc_from_key, loc_key
 from .config import Config
-from .desired import AGY_HOOK_KEY, HOOK_SUFFIX, DesiredState, FileTarget, build
+from .desired import (
+    AGY_HOOK_KEY,
+    HOOK_SUFFIX,
+    OLD_AGY_HOOK_MATCHERS,
+    OLD_CLAUDE_HOOK_MATCHERS,
+    DesiredState,
+    FileTarget,
+    build,
+)
 from .errors import ConflictError, ValidationError
 from .fsutil import (
     ConcurrentChange,
@@ -144,6 +152,35 @@ def _merge(cur: Any, want: Any, prev_keys: set[str]) -> Any:
 def _record(want: Any, policy: str, project: str | None) -> dict:
     keys = sorted(want.keys()) if isinstance(want, dict) and policy == "merge" else None
     return {"policy": policy, "keys": keys, "digest": entry_digest(want, keys), "project": project}
+
+
+def _widen_hook_matcher(cur: Any, loc: Locator, want: Any, client: str) -> tuple[dict, str] | None:
+    """Upgrade a matcher AREI itself wrote earlier. A matcher the user changed,
+    or a group shared with other hooks, is left alone."""
+    if not isinstance(cur, dict) or not isinstance(want, dict):
+        return None
+    if client == "claude" and loc[-1].startswith("@hook:"):
+        widened = _widened(cur, want, OLD_CLAUDE_HOOK_MATCHERS, loc[-1][6:])
+        return (widened, f"matcher: {json.dumps(cur.get('matcher'))} -> {json.dumps(want['matcher'])}") if widened else None
+    if client != "antigravity" or loc != (AGY_HOOK_KEY,):
+        return None
+    groups, wanted = cur.get("PreToolUse"), want.get("PreToolUse")
+    if not (isinstance(groups, list) and len(groups) == 1 and isinstance(groups[0], dict) and wanted):
+        return None
+    widened = _widened(groups[0], wanted[0], OLD_AGY_HOOK_MATCHERS, HOOK_SUFFIX)
+    if not widened:
+        return None
+    detail = f"matcher: {json.dumps(groups[0].get('matcher'))} -> {json.dumps(wanted[0]['matcher'])}"
+    return {**cur, "PreToolUse": [widened]}, detail
+
+
+def _widened(group: dict, want: dict, old_matchers: tuple[str, ...], suffix: str) -> dict | None:
+    old, new = group.get("matcher"), want.get("matcher")
+    hooks = group.get("hooks") or []
+    if old == new or old not in old_matchers or not all(
+            isinstance(h, dict) and runs_executable(str(h.get("command", "")), suffix) for h in hooks):
+        return None
+    return {**group, "matcher": new}
 
 
 def _repair_hook_command(cur: Any, loc: Locator, want: Any, client: str) -> tuple[dict, str] | None:
@@ -262,9 +299,19 @@ def plan_file(ft: FileTarget, record: dict | None, current: bytes | None, *, ado
             if cur is None:
                 adapter.put(doc, loc, want.value)
                 changes.append(EntryChange("recreate" if rec else "create", loc, label))
-            elif ft.client in ("claude", "antigravity") and (fix := _repair_hook_command(cur, loc, want.value, ft.client)):
-                adapter.put(doc, loc, fix[0])
-                changes.append(EntryChange("update", loc, label, ["hooks{command}"], [fix[1]]))
+            else:
+                fields, details = [], []
+                if ft.client in ("claude", "antigravity") and (fix := _repair_hook_command(cur, loc, want.value, ft.client)):
+                    cur = fix[0]
+                    fields.append("hooks{command}")
+                    details.append(fix[1])
+                if fix := _widen_hook_matcher(cur, loc, want.value, ft.client):
+                    cur = fix[0]
+                    fields.append("matcher")
+                    details.append(fix[1])
+                if fields:
+                    adapter.put(doc, loc, cur)
+                    changes.append(EntryChange("update", loc, label, fields, details))
             new_entries[key] = {**_record(want.value, "ensure-present", want.project), "label": label}
             continue
         if cur is None:
@@ -493,22 +540,29 @@ def _apply_locked(cfg: Config, st: StateDir, *, dry_run: bool, adopt: str, verbo
     desired = build(cfg, secrets)
     ledger = st.load_ledger()
     plan = make_plan(cfg, desired, ledger, secrets, adopt=adopt)
+    links = scoped_skills.plan_links(cfg, desired.skill_links, desired.frozen_projects)
     _report_desired(desired, out)
-    for line in describe(plan, verbose=verbose):
+    for line in [*describe(plan, verbose=verbose), *scoped_skills.describe(links)]:
         out(line)
     if plan.conflicts:
         raise ConflictError(f"{len(plan.conflicts)} conflicting entr{'y' if len(plan.conflicts) == 1 else 'ies'}; nothing written",
                             hint="inspect the entries, then rerun with --adopt preserve (keep their extra fields) or --adopt wholesale")
-    if not plan.writes:
-        if not dry_run and plan.ledger.files != ledger.files:
-            st.save_ledger(plan.ledger)
+    if not plan.writes and not links.writes:
+        if not dry_run:
+            if plan.ledger.files != ledger.files:
+                st.save_ledger(plan.ledger)
+            scoped_skills.apply_links(cfg, links, out)  # records adopted links only
         out("No changes.")
         return 0
     if dry_run:
-        out(f"Dry run: {len(plan.writes)} file(s) would change; nothing written.")
+        out(f"Dry run: {len(plan.writes)} file(s) and {len(links.writes)} skill link(s) would change; nothing written.")
         return 0
-    res = execute(cfg, st, plan, operation, secrets=secrets, adopt=adopt, receipt_extra=_receipt_summary(desired))
-    out(f"Applied {res['written']} file change(s). Snapshot: {res['snapshot']}")
+    if plan.writes:
+        res = execute(cfg, st, plan, operation, secrets=secrets, adopt=adopt, receipt_extra=_receipt_summary(desired))
+        out(f"Applied {res['written']} file change(s). Snapshot: {res['snapshot']}")
+    done = scoped_skills.apply_links(cfg, links, out)
+    if links.writes:
+        out(f"Updated {done} skill link(s).")
     return 0
 
 
@@ -800,9 +854,10 @@ def _apply_unlocked(cfg: Config, st: StateDir, out) -> int:
         out(line)
     if plan.conflicts:
         raise ConflictError("conflicting entries; nothing written")
-    if not plan.writes:
+    if plan.writes:
+        res = execute(cfg, st, plan, "recover-forward", secrets=secrets, receipt_extra=_receipt_summary(desired))
+        out(f"Applied {res['written']} file change(s). Snapshot: {res['snapshot']}")
+    else:
         out("No changes.")
-        return 0
-    res = execute(cfg, st, plan, "recover-forward", secrets=secrets, receipt_extra=_receipt_summary(desired))
-    out(f"Applied {res['written']} file change(s). Snapshot: {res['snapshot']}")
+    scoped_skills.apply_links(cfg, scoped_skills.plan_links(cfg, desired.skill_links, desired.frozen_projects), out)
     return 0

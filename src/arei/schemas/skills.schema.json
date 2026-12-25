@@ -8,6 +8,7 @@
   "properties": {
     "schema_version": {"const": 3},
     "canonical_dir": {"type": "string"},
+    "library_dir": {"type": "string", "description": "Where profile-scoped skills live. No client should read it. Default ~/.agents/skill-library."},
     "mirrors": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
     "custom_skills": {
       "type": "array",

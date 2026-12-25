@@ -111,6 +111,7 @@ def cmd_plan(args) -> int:
 
 
 def cmd_status(args) -> int:
+    from . import scoped_skills
     from .desired import build
     from .engine import describe, load_secrets, make_plan
     from .state import StateDir
@@ -124,14 +125,17 @@ def cmd_status(args) -> int:
     r = st.load_receipt() or {}
     _out(f"Last operation: {r.get('operation', 'none')} at {r.get('completed', '-')} (snapshot {r.get('snapshot', '-')})")
     secrets = load_secrets(cfg)
-    plan = make_plan(cfg, build(cfg, secrets), st.load_ledger(), secrets)
-    lines = describe(plan)
+    desired = build(cfg, secrets)
+    plan = make_plan(cfg, desired, st.load_ledger(), secrets)
+    links = scoped_skills.plan_links(cfg, desired.skill_links, desired.frozen_projects)
+    lines = describe(plan) + (scoped_skills.describe(links) if links.writes else [])
     if not lines:
         _out("In sync: native files match the desired state.")
         return 0
     for line in lines:
         _out(line)
-    raise DriftDetected(f"{len(plan.writes)} file(s) differ from the desired state", hint="`arei apply` reconciles them")
+    raise DriftDetected(f"{len(plan.writes)} file(s) and {len(links.writes)} skill link(s) differ from the desired state",
+                        hint="`arei apply` reconciles them")
 
 
 def cmd_rollback(args) -> int:
@@ -379,6 +383,9 @@ def cmd_rules(args) -> int:
 
 
 def cmd_skills(args) -> int:
+    from . import scoped_skills
+    from .desired import build
+    from .engine import load_secrets
     from .linkage import skills_status, skills_sync
 
     cfg = _cfg(args)
@@ -387,6 +394,21 @@ def cmd_skills(args) -> int:
         _out(f"  {r.state:11s} {contract_str(str(r.dest))}" + (f"  ({r.detail})" if r.detail else ""))
     if not res:
         _out("No custom skills configured.")
+    secrets = {}
+    try:
+        secrets = load_secrets(cfg)
+    except AreiError:
+        pass  # skills do not depend on credentials
+    desired = build(cfg, secrets)
+    links = scoped_skills.plan_links(cfg, desired.skill_links, desired.frozen_projects)
+    for pp in desired.projects:
+        if pp.skills:
+            _out(f"  project {pp.intent.id}: {', '.join(pp.skills)}")
+    for line in scoped_skills.describe(links):
+        _out(line)
+    for d in desired.diagnostics:
+        if d.level == "warn" and "skill" in d.message:
+            _out(f"  WARN: {d.message}")
     return 0
 
 
@@ -468,7 +490,8 @@ def cmd_eval(args) -> int:
 
 
 def cmd_uninstall(args) -> int:
-    """Remove AREI-owned entries and rules links from native files; config, vault, snapshots and skill mirrors stay."""
+    """Remove AREI-owned entries, rules links and project skill links; config, vault, snapshots and skill mirrors stay."""
+    from . import scoped_skills
     from .desired import DesiredState
     from .engine import describe, execute, load_secrets, make_plan
     from .linkage import COPY_MARKER, rules_status
@@ -488,14 +511,19 @@ def cmd_uninstall(args) -> int:
         for line in describe(plan):
             _out(line)
         links = [r for r in rules_status(cfg) if r.state == "ok"]
+        skill_links = scoped_skills.plan_links(cfg, {}, set())
+        for line in scoped_skills.describe(skill_links):
+            _out(line)
         for r in links:
             _out(f"unlink rules {contract_str(str(r.dest))}")
         if args.dry_run:
-            _out(f"Dry run: {len(plan.writes)} file(s) and {len(links)} rules link(s) would change; nothing written.")
+            _out(f"Dry run: {len(plan.writes)} file(s), {len(links)} rules link(s) and {len(skill_links.writes)} skill link(s) "
+                 "would change; nothing written.")
             return 0
         if plan.writes:
             res = execute(cfg, st, plan, "uninstall", secrets=secrets)
             _out(f"Removed AREI-owned entries from {res['written']} file(s). Snapshot: {res['snapshot']}")
+        scoped_skills.apply_links(cfg, skill_links, _out)
         for r in links:
             if r.dest.is_symlink():
                 r.dest.unlink()

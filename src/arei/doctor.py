@@ -35,6 +35,22 @@ def _mode(p: Path) -> int | None:
         return None
 
 
+def _check_project_skills(cfg: Config, secrets: dict[str, str], add) -> None:
+    from . import scoped_skills
+    from .desired import build
+
+    if not any(scoped_skills.scoped_names(cfg, p) for p in cfg.profiles):
+        return
+    desired = build(cfg, secrets)
+    links = scoped_skills.plan_links(cfg, desired.skill_links, desired.frozen_projects)
+    problems = [d.message for d in desired.diagnostics if d.level == "warn" and "skill" in d.message]
+    problems += [f"{contract_str(str(c.path))}: {c.detail}" for c in links.changes if c.kind == "conflict"]
+    if links.writes:
+        problems.append(f"{len(links.writes)} link(s) out of date (run `arei apply`)")
+    add("project-skills", "warn" if problems else "ok",
+        "; ".join(problems[:6]) if problems else f"{len(desired.skill_links)} link(s) in place")
+
+
 def run_checks(cfg: Config, *, secrets: dict[str, str] | None, vault_error: str | None) -> list[Check]:
     from .desired import build
     from .engine import make_plan
@@ -167,6 +183,7 @@ def run_checks(cfg: Config, *, secrets: dict[str, str] | None, vault_error: str 
     if cfg.skills:
         add("skills", "ok" if not bad_skills else "warn", "skill mirrors consistent" if not bad_skills else
             "; ".join(f"{contract_str(str(s.dest))}: {s.state}" for s in bad_skills[:6]))
+    _check_project_skills(cfg, secrets or {}, add)
 
     # Supply chain: unpinned launchers
     unpinned = []

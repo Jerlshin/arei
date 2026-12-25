@@ -39,7 +39,9 @@ AREI is a single Python package with no service component. Every command is a sh
 | `fsutil.py` | Atomic replacement, owner-only creation, fingerprints, cross-process file lock. |
 | `secrets.py` | SOPS+age vault access; values stay in memory. |
 | `linkage.py` | Shared rules file links and skill mirrors (only ever adds links). |
+| `scoped_skills.py` | Profile-scoped skill links in projects; records and removes only its own. |
 | `safety_hook.py`, `hooks.py` | The cross-client accident-guard hook and its self-test. |
+| `shellparse.py`, `guards.py` | Shell lexer and the structured checks the hook runs on parsed commands. |
 | `memory.py` | `arei-memory`: zone-scoped FTS5 search and handoffs. |
 | `restricted.py` | Restricted-work classification and the fail-closed launcher. |
 | `probe.py` | Direct MCP probes (handshake, `tools/list`, optional tool call). |

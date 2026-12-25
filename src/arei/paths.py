@@ -17,6 +17,7 @@ import sys
 from pathlib import Path, PurePath
 
 IS_WINDOWS = os.name == "nt"
+IS_MACOS = sys.platform == "darwin"
 
 _PLACEHOLDER_RE = re.compile(r"\$\{(HOME|AREI_HOME)\}")
 

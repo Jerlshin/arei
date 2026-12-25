@@ -11,15 +11,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import scoped_skills
 from .adapters import Locator
 from .config import Config, ProjectIntent
 from .gitutil import RepoInfo, is_tracked, repo_info
-from .paths import IS_WINDOWS, canonical, contract_str, find_executable, hook_command, real_home
+from .paths import IS_WINDOWS, canonical, contract_str, find_executable, hook_command, is_within, real_home
 from .render import render
 
 HOOK_SUFFIX = "arei-safety-hook"
-CLAUDE_HOOK_MATCHER = "Bash|PowerShell"
+CLAUDE_HOOK_MATCHER = "Bash|PowerShell|Read|Grep"
+# Matchers earlier releases wrote; an entry still carrying one is widened in place.
+OLD_CLAUDE_HOOK_MATCHERS = ("Bash|PowerShell",)
 CODEX_HOOK_MATCHER = "Bash|shell_command"
+AGY_HOOK_MATCHER = "run_command|read_file"
+OLD_AGY_HOOK_MATCHERS = ("run_command",)
 AGY_HOOK_KEY = "arei-safety"
 CODEX_WS_FILE = (".codex", "config.toml")
 AGY_WS_FILE = (".agents", "mcp_config.json")
@@ -61,6 +66,7 @@ class ProjectPlan:
     servers: list[str] = field(default_factory=list)
     skipped: dict[str, str] = field(default_factory=dict)
     repo: RepoInfo | None = None
+    skills: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -72,6 +78,7 @@ class DesiredState:
     diagnostics: list[Diagnostic]
     # files whose existing AREI-owned entries must be left untouched (e.g. missing project)
     frozen_projects: set[str] = field(default_factory=set)
+    skill_links: dict[Path, scoped_skills.Link] = field(default_factory=dict)
 
 
 def safety_hook_command() -> str:
@@ -100,7 +107,7 @@ def hook_groups(cmd: str) -> dict[str, Any]:
         },
         "antigravity": {
             "enabled": True,
-            "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
+            "PreToolUse": [{"matcher": AGY_HOOK_MATCHER, "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
         },
     }
 
@@ -132,6 +139,26 @@ def compose(cfg: Config, profile_names: list[str], zone: str | None) -> tuple[li
         else:
             out.append(m)
     return out, blocked, restricted
+
+
+def _project_skills(cfg: Config, p: ProjectIntent, is_home: bool, diags: list[Diagnostic]) -> list[tuple[str, Path]]:
+    """Scoped skills (name, source) this project's profiles ask for."""
+    out: dict[str, Path] = {}
+    for profile in p.profiles:
+        for name in scoped_skills.scoped_names(cfg, profile):
+            source, still_global = scoped_skills.source_of(cfg, name)
+            if source is None:
+                diags.append(Diagnostic("warn", f"project '{p.id}': profile '{profile}' lists skill '{name}' but it is not in "
+                                                 f"{contract_str(str(scoped_skills.library_dir(cfg)))}"))
+            elif still_global:
+                diags.append(Diagnostic("warn", f"skill '{name}' is still installed globally, so profile '{profile}' does not scope it; "
+                                                 f"move it to {contract_str(str(scoped_skills.library_dir(cfg)))}"))
+            elif is_home:
+                diags.append(Diagnostic("warn", f"project '{p.id}': a project's skills folder in the home directory is global; "
+                                                 f"skill '{name}' not linked"))
+            else:
+                out.setdefault(name, source)
+    return list(out.items())
 
 
 def _project_key_root(p: ProjectIntent, repo: RepoInfo | None) -> Path:
@@ -227,6 +254,7 @@ def build(cfg: Config, secrets: dict[str, str], *, include_hooks: bool = True) -
     # ---------------------------------------------------------------- projects
     plans: list[ProjectPlan] = []
     frozen: set[str] = set()
+    skill_links: dict[Path, scoped_skills.Link] = {}
     global_codex = canonical(cx.config) if cx else None
     global_agy = canonical(ag.config) if ag else None
     for p in cfg.projects:
@@ -325,6 +353,23 @@ def build(cfg: Config, secrets: dict[str, str], *, include_hooks: bool = True) -
                             diags.append(Diagnostic("info", f"project '{p.id}': antigravity '{s}': {d}"))
                     if ft.entries:
                         excluded.append("/" + "/".join(AGY_WS_FILE))
+        skill_dirs = []
+        if any(ct.config in files for ct in cfg.targets.claude):
+            skill_dirs.append(scoped_skills.CLAUDE_SKILLS)
+        if codex_installed or agy_installed:
+            skill_dirs.append(scoped_skills.AGENTS_SKILLS)
+        for name, source in _project_skills(cfg, p, is_home, diags):
+            pp.skills.append(name)
+            for root in roots:
+                for parts in skill_dirs:
+                    link = root.joinpath(*parts, name)
+                    skill_links[link] = scoped_skills.Link(str(source), name, p.id)
+                    info = repo_info(root) if repo else None
+                    if info and is_within(root, info.toplevel):
+                        top = info.toplevel
+                        rel = "/".join((*root.relative_to(top).parts, *parts, name))
+                        if not is_tracked(top, rel):
+                            excluded.append("/" + rel)
         if repo and excluded:
             ex = repo.common_dir / "info" / "exclude"
             ft = target(ex, adapter="text-block", client="git", scope="repo-meta", label=f"git exclude @ {p.id}",
@@ -334,4 +379,4 @@ def build(cfg: Config, secrets: dict[str, str], *, include_hooks: bool = True) -
             ft.entries[("block",)] = DesiredEntry(merged, label="exclude AREI workspace files", project=p.id)
         plans.append(pp)
 
-    return DesiredState(files, active_global, gskipped, plans, diags, frozen)
+    return DesiredState(files, active_global, gskipped, plans, diags, frozen, skill_links)

@@ -17,11 +17,17 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "regex"],
+        "required": ["id"],
+        "oneOf": [{"required": ["regex"]}, {"required": ["check"]}],
         "properties": {
           "id": {"type": "string", "pattern": "^[a-z0-9-]+$"},
           "description": {"type": "string"},
-          "regex": {"type": "string", "minLength": 1}
+          "regex": {"type": "string", "minLength": 1, "description": "Matched against the raw command text, including quoted strings."},
+          "check": {"enum": ["recursive_delete", "force_push", "secret_read", "vault_decrypt"]},
+          "paths": {"type": "array", "items": {"type": "string"}, "description": "Protected directories (recursive_delete) or files (secret_read, vault_decrypt). Globs and ${HOME} allowed."},
+          "dirs": {"type": "array", "items": {"type": "string"}, "description": "secret_read: folders that must not be copied or searched as a whole."},
+          "exclude": {"type": "array", "items": {"type": "string"}, "description": "secret_read: file names that are not secret, e.g. *.pub."},
+          "branches": {"type": "array", "items": {"type": "string"}, "description": "force_push: protected branches (default main, master)."}
         }
       }
     }

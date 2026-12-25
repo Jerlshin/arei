@@ -146,11 +146,37 @@ schema_version: 3
 zone_command_blocks: true          # apply zones' blocked_commands in the hook
 catastrophic_denies:
   - id: no-force-push-main
-    description: Force-push to main or master
-    regex: '\bgit\s+push\b.*(--force|-f\b).*\b(main|master)\b'
+    description: Force-push to or deletion of a protected branch
+    check: force_push
+    branches: [main, master]
 ```
 
-Rules are Python regular expressions matched against the shell command an agent is about to run. Test changes with `arei hooks test`.
+A rule has either `check` or `regex`.
+
+| `check` | Denies | Fields |
+|---|---|---|
+| `recursive_delete` | `rm -r`, `find -delete`, `Remove-Item -Recurse` on a listed directory or any directory above it | `paths` |
+| `force_push` | force-pushing, deleting or mirroring a protected branch (`git push -f` with no refspec reads the current branch) | `branches` |
+| `secret_read` | printing, copying or sending a listed file; on Claude Code also `Read` and `Grep` of it | `paths`, `dirs`, `exclude` |
+| `vault_decrypt` | `sops` decrypt, edit or exec on a listed file | `paths` |
+
+Checks parse the command: quoted text, comments, search patterns, commit messages and here-document bodies are data and never match. `bash -c`, `eval`, command substitutions, wrappers such as `sudo` and `env`, `cd` and simple variable assignments are followed. A value known only at run time (`rm -rf "$DIR"`) is not guessed.
+
+`regex` rules are Python regular expressions matched against the **raw** command text, so they also match quoted text. Test changes with `arei hooks test`.
+
+## registry/skills.yaml and profile skills
+
+```yaml
+schema_version: 3
+canonical_dir: ~/.agents/skills        # seen by every session
+library_dir: ~/.agents/skill-library   # seen by none until linked (default)
+mirrors: [~/.claude/skills]
+custom_skills: []                      # mirrored everywhere
+```
+
+A skill named in a non-global profile's `skills:` list, and not in `custom_skills`, is installed only in projects that use that profile: `arei apply` links it from `library_dir` into `<project>/.claude/skills/` and `<project>/.agents/skills/`, and excludes those links from Git locally. Removing the profile or project removes the links. AREI changes only links it created; `arei skills status` and `arei doctor` report a missing source, a conflicting file, or a skill that is still installed globally (which scoping cannot hide).
+
+`arei rollback` restores native files, not skill links: links always follow the configuration, so revert the profile and run `arei apply`.
 
 ## Environment variables
 

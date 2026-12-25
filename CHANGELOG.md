@@ -4,10 +4,16 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+- The accident guard parses shell commands instead of matching regular expressions against them. Rules in `policies/safety.yaml` can now use `check:` (`recursive_delete`, `force_push`, `secret_read`, `vault_decrypt`). Quoted text, comments, search patterns and here-documents no longer trigger a deny, and spellings the old patterns missed are caught (`rm -rf ~/`, `rm -fr /`, `rm -r -f ~`, `rm -rf "$HOME"`, `git push origin +main`, `base64` of a key). Existing `regex` rules keep working; copy the bundled `safety.yaml` to adopt the checks. Upgrade before editing the policy: 3.0.0 reads a `check` rule as an empty pattern and denies every command.
+- The Claude Code hook matcher now includes `Read` and `Grep`, and the Antigravity one `read_file`. `arei apply` widens a matcher AREI wrote earlier and leaves a customised one alone.
+
 ### Added
+- Profile `skills:` lists now work: a skill named by a non-global profile is linked from `library_dir` into each project using that profile, and removed when it is detached.
 - Bundled project-scoped `gitlab` profile and `gitlab` MCP server template (`https://gitlab.com/api/v4/mcp`, OAuth), kept out of `core` so it is attached only to projects that use GitLab (`arei project add PATH --profile gitlab`).
 
 ### Fixed
+- `arei hooks status` and `arei doctor` reported the guard installed although Antigravity rejected `hooks.json` because of another hook's malformed entry, which stops every hook in the file.
 - `rules_targets()` no longer dereferences leaf symlinks when deduplicating targets, so `arei rules status`, `arei doctor`, and `arei uninstall` see every linked client rules file on macOS and Linux instead of collapsing them to one.
 - Windows: the accident-guard hook never ran in Claude Code. AREI wrote its command as `C:\Users\you\.local\bin\arei-safety-hook.exe`, and Claude Code runs hook commands with Git Bash, which strips unquoted backslashes (`C:Usersyou...: command not found`, exit 127). Hook commands are now written with forward slashes, and double-quoted with POSIX-safe escaping when the path contains whitespace or shell metacharacters. `arei apply` repairs broken existing Claude Code and Antigravity hook entries (leaving Codex untouched to preserve hook trust), and `arei status`, `arei hooks status` and `arei doctor` report them.
 - `arei hooks test` runs the hook command through the client shell (`/bin/sh`, or Git Bash on Windows, with fallback discovery for Scoop/Chocolatey shims and standard install paths) instead of executing it directly, so it fails where the client would.

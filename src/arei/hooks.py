@@ -40,6 +40,27 @@ def _hook_cmds(doc: dict, client: str) -> list[str]:
     return [str(h.get("command", "")) for g in groups if isinstance(g, dict) for h in g.get("hooks") or [] if isinstance(h, dict)]
 
 
+_AGY_GROUPED = ("PreToolUse", "PostToolUse")  # [{matcher, hooks: [handler]}]
+_AGY_FLAT = ("SessionStart", "PreInvocation", "PostInvocation", "Stop")  # [handler]
+
+
+def antigravity_schema_error(doc: dict) -> str | None:
+    """Antigravity drops the *whole* file when one handler is malformed, so every
+    hook in it stops running. Returns where the first problem is."""
+    if "hooks" in doc:  # the portable Agent Plugins format, not checked here
+        return None
+    for name, block in doc.items():
+        if not isinstance(block, dict):
+            return f"'{name}' is not an object"
+        for event in (*_AGY_GROUPED, *_AGY_FLAT):
+            for i, entry in enumerate(block.get(event) or []):
+                handlers = entry.get("hooks") if event in _AGY_GROUPED and isinstance(entry, dict) else [entry]
+                if not isinstance(handlers, list) or not all(
+                        isinstance(h, dict) and isinstance(h.get("command"), str) and h["command"] for h in handlers):
+                    return f"'{name}' {event}[{i}] has no command where Antigravity expects one"
+    return None
+
+
 def status(cfg: Config) -> list[HookState]:
     files: list[tuple[str, Path]] = [("claude:" + c.name, c.settings) for c in cfg.targets.claude]
     if cfg.targets.codex and cfg.targets.codex.hooks:
@@ -71,6 +92,8 @@ def status(cfg: Config) -> list[HookState]:
                 note = "hook command contains unquoted shell characters so the client shell cannot run it; `arei apply` repairs it"
         elif exe and exe.is_absolute() and not exe.exists():
             note = "hook command does not exist"
+        if client == "antigravity" and (problem := antigravity_schema_error(doc)):
+            note = f"Antigravity rejects this file, so the guard does not run: {problem}"
         out.append(HookState(client, path, "installed", cmd, note))
     if cfg.targets.codex:
         trusted = _codex_trusted(cfg.targets.codex.config, cfg.targets.codex.hooks)
@@ -103,6 +126,7 @@ SAMPLES = [
     ("codex deny", {"hook_event_name": "PreToolUse", "tool_name": "shell_command", "tool_input": {"command": "git push --force origin main"}, "cwd": "{home}"}, True),
     ("antigravity allow", {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo ok"}}, "cwd": "{home}"}, False),
     ("antigravity deny", {"toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /"}}, "cwd": "{home}"}, True),
+    ("quoted text allow", {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "echo 'git push --force origin main'"}, "cwd": "{home}"}, False),
 ]
 
 

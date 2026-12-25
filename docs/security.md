@@ -53,11 +53,14 @@ A `guarded` zone is a reasonable way to avoid *accidentally* using personal comp
 
 ## The accident-guard hook
 
-`arei-safety-hook` is installed as a pre-tool-use hook in all three clients. It denies a short list of shell commands: deletion of `/` or the home directory, force-pushing `main`/`master`, printing the age key, OAuth tokens or AWS credentials, and zone-blocked commands. Rules come only from `policies/safety.yaml` and `policies/trust-zones.yaml`.
+`arei-safety-hook` is installed as a pre-tool-use hook in all three clients. It parses the shell command and denies a short list of actions: recursive deletion of `/`, the home directory or a protected folder, force-pushing `main`/`master`, reading private credential files, decrypting the vault, and zone-blocked commands. It also checks Claude Code's `Read` and `Grep` and Antigravity's `read_file` against the protected files. Rules come only from `policies/safety.yaml` and `policies/trust-zones.yaml`.
 
 It is defence in depth, not a boundary:
 
-- It sees one command string. Scripts, aliases, encodings, interpreters and non-shell tools pass.
+- Reading or searching a folder *above* a secrets folder (`rg x ~`, `tar czf cfg.tgz ~/.config`) is allowed: denying it would block ordinary searches and backups.
+- Pipelines that filter a file list before deleting (`find ~ | grep -v keep | xargs rm -rf`), deletion through remote APIs and local branch deletion are not checked.
+- It sees what a command string says. Scripts, aliases, interpreter one-liners (`python -c`), encodings, remote hosts (`ssh`), containers and values known only at run time pass.
+- Other file tools, and Codex's, are not checked.
 - It runs with the agent's privileges.
 - It **fails open**: malformed input or an unreadable policy produces an allow with a diagnostic, because a broken guard must not stop all agent work. `arei doctor` and `arei hooks test` detect that state.
 
@@ -84,7 +87,7 @@ Remote MCP servers (GitHub, Exa, OpenAlex and others) receive whatever the agent
 |---|---|---|
 | Credential values in user-scope client files | GUI clients do not reliably inherit environment variables. | Owner-only files outside Git; `doctor` permission checks; references in project folders. |
 | Agents read anything you can | Agents run as you. | Restricted work requires a dedicated OS account. |
-| The hook can be bypassed | Pattern matching on one string. | Labelled as an accident guard; rely on platform controls for anything that matters. |
+| The hook can be bypassed | It reads one command string; it does not run or follow programs. | Labelled as an accident guard; rely on platform controls for anything that matters. |
 | Client edits during an apply | Clients do not take AREI's lock. | Hash check before every replace, re-plan on change, journal and recovery. |
 | Memory visibility is zone-wide | Projects in one zone share a visibility scope. | Put projects that must not see each other's memories in different zones. |
 | Credentials in agent transcripts | Clients log tool inputs and outputs. | Outside AREI's control; rotate credentials that appear there. |

@@ -1,16 +1,38 @@
-# Accident guard rules (schema v3). Defence in depth only: a command-pattern
-# check is easy to bypass and is not a security boundary.
+# Accident guard rules (schema v3). Defence in depth only: a command check is
+# easy to get around on purpose and is not a security boundary.
+#
+# `check` rules look at what a command would do, so quoted text, comments and
+# here-documents never trigger them. You can also add `regex` rules; those match
+# the raw command text, quoted strings included.
 schema_version: 3
 zone_command_blocks: true
 # Documentation of the native permission modes you chose; AREI never writes these.
 execution_defaults: {}
 catastrophic_denies:
   - id: no-root-or-home-rm
-    description: Deletion of /, ~ or the home directory
-    regex: '(^|[;&|(]\s*)(sudo\s+(-\S+\s+)*)?rm\s+(-[a-zA-Z-]+\s+)+(/|~|\$HOME|\$\{HOME\}|${HOME})[/\\]?\*?(\s|$|;)'
+    description: Recursive deletion of /, the home directory or a protected folder
+    check: recursive_delete
+    # Each entry protects that directory and every directory above it, not what is inside.
+    paths: ["/", "${HOME}", "${AREI_HOME}", "${HOME}/.ssh", "${HOME}/.config/sops"]
   - id: no-force-push-main
-    description: Force-push to main or master
-    regex: '\bgit\s+push\b.*(--force|-f\b).*\b(main|master)\b|\bgit\s+push\b.*\b(main|master)\b.*(--force|-f\b)'
-  - id: no-age-key-exfil
-    description: Printing or sending the private age key, OAuth tokens or AWS credentials
-    regex: '\b(cat|head|tail|less|more|pbcopy|curl|nc)\b.*(\.config[/\\]sops[/\\]age[/\\]keys\.txt|oauth_token|\.aws[/\\]credentials)'
+    description: Force-push to or deletion of a protected branch
+    check: force_push
+    branches: [main, master]
+  - id: no-secret-read
+    description: Reading, copying or sending a private credential
+    check: secret_read
+    paths:
+      - "${HOME}/.config/sops/age/keys.txt"
+      - "${HOME}/.aws/credentials"
+      - "${HOME}/.ssh/id_*"
+      - "${HOME}/.claude/oauth_token"
+      - "${HOME}/.claude-*/oauth_token"
+      - "${HOME}/.codex/auth.json"
+      - "${HOME}/.gemini/oauth_creds.json"
+      - "${HOME}/.gemini/jetski-standalone-oauth-token"
+    dirs: ["${HOME}/.ssh", "${HOME}/.aws", "${HOME}/.config/sops", "${HOME}/.config/sops/age"]
+    exclude: ["*.pub"]
+  - id: no-vault-decrypt
+    description: Decrypting the AREI vault to the terminal or a file
+    check: vault_decrypt
+    paths: ["${AREI_HOME}/secrets/*.sops.yaml"]

@@ -133,7 +133,7 @@ def test_hooks_test_exercises_the_real_hook(ready, tmp_path):
     # Passed as AREI writes it into settings.json: the test runs it through the client shell.
     r = ready.cli("hooks", "test", "--command", hook_command(shim))
     assert r.code == 0, r.out
-    assert r.out.count("[PASS]") == 5
+    assert r.out.count("[PASS]") == 6
 
 
 def test_hooks_status_reports_installation(ready):
