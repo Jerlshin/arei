@@ -107,6 +107,8 @@ def _followed(path: str, *, last: bool = True) -> str:
     parts = path.split("/")
     end = next((i for i, part in enumerate(parts) if _GLOBS.intersection(part)), len(parts) if last else len(parts) - 1)
     head = "/".join(parts[:end])
+    if head.endswith(":"):
+        head += "/"  # `c:` alone means the current directory of that drive
     return posixpath.join(norm(os.path.realpath(head)), *parts[end:]) if head else path
 
 
@@ -485,7 +487,10 @@ def _zone(inv: Invocation, ctx: Context) -> str | None:
 
     if not inv.name or not any(blocked(commands) for _, _, commands in ctx.blocks):
         return None
-    for cwd in (ctx.session_cwd, _followed(inv.cwd) if inv.cwd else None):
+    places = [ctx.session_cwd, _followed(inv.cwd) if inv.cwd else None]
+    # A linked worktree can be anywhere (Codex keeps them under ~/.codex); its git directory is in the repository.
+    places += [_followed(gitdir) for gitdir in map(_git_dir, places) if gitdir]
+    for cwd in places:
         best = None
         for prefixes, zone, commands in ctx.blocks:
             for prefix in prefixes:

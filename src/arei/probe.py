@@ -16,6 +16,10 @@ OAuth servers are reported as ``oauth (client-managed)``: their tokens live
 in each client's own store and AREI never handles them.
 
 Credential values are never printed; error text is redacted.
+
+:func:`probe_all` runs several probes at a time: nearly all of the time goes to
+servers starting up. What the tool definitions of each server would cost a model
+is measured on the way.
 """
 
 from __future__ import annotations
@@ -29,14 +33,17 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from . import __version__
+from .context import ServerSize, measure_server
 from .paths import find_executable
 from .render import render
 from .secrets import redact
 
 PROTOCOL = "2025-06-18"
+MAX_PARALLEL = 6  # local servers are whole Node or Python processes
 
 
 @dataclass
@@ -48,6 +55,7 @@ class ProbeResult:
     seconds: float = 0.0
     missing_tools: list[str] = field(default_factory=list)
     call: str | None = None
+    size: ServerSize | None = None
 
 
 class _Stdio:
@@ -161,6 +169,13 @@ class _Http:
         pass
 
 
+def probe_all(servers: dict[str, dict], secrets: dict[str, str], *, timeout: float | None = None,
+              call: tuple[str, dict] | None = None) -> list[ProbeResult]:
+    """Results in the order of ``servers``."""
+    with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as pool:
+        return list(pool.map(lambda item: probe(*item, secrets, timeout=timeout, call=call), servers.items()))
+
+
 def probe(name: str, spec: dict, secrets: dict[str, str], *, timeout: float | None = None, call: tuple[str, dict] | None = None) -> ProbeResult:
     hc = spec.get("healthcheck") or {}
     t = float(timeout or hc.get("timeout_sec") or 20)
@@ -183,7 +198,7 @@ def probe(name: str, spec: dict, secrets: dict[str, str], *, timeout: float | No
             return ProbeResult(name, "unreachable", detail=redact(str(init["error"].get("message", "")), secrets)[:200],
                                seconds=time.monotonic() - start)
         conn.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        tools: list[str] = []
+        definitions: list[dict] = []
         cursor = None
         rid = 2
         for _ in range(50):
@@ -194,14 +209,16 @@ def probe(name: str, spec: dict, secrets: dict[str, str], *, timeout: float | No
                 return ProbeResult(name, "unauthorised", detail=redact(str(resp["error"].get("message", "")), secrets)[:200],
                                    seconds=time.monotonic() - start)
             res = resp.get("result") or {}
-            tools += [x.get("name", "") for x in res.get("tools") or []]
+            definitions += res.get("tools") or []
             cursor = res.get("nextCursor")
             if not cursor:
                 break
+        tools = [x.get("name", "") for x in definitions]
         missing = [x for x in hc.get("expected_tools") or [] if x not in tools]
         state = "healthy" if len(tools) >= int(hc.get("min_tools") or 1) and not missing else "unhealthy"
         detail = "" if state == "healthy" else f"{len(tools)} tools (minimum {hc.get('min_tools') or 1})"
-        out = ProbeResult(name, state, len(tools), detail, time.monotonic() - start, missing)
+        size = measure_server(name, definitions, str((init.get("result") or {}).get("instructions") or ""))
+        out = ProbeResult(name, state, len(tools), detail, time.monotonic() - start, missing, size=size)
         if call:
             tool, args = call
             resp = conn.request(rid, "tools/call", {"name": tool, "arguments": args})

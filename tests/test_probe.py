@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
+from conftest import posix_only
 
-from arei.probe import probe
+from arei.probe import probe, probe_all
 
 FAKE_STDIO = r'''
 import json, sys
@@ -44,6 +46,35 @@ def stdio_spec(tmp_path):
 def test_stdio_paginates_and_reports_healthy(stdio_spec):
     r = probe("fake", stdio_spec, {})
     assert r.state == "healthy" and r.tools == 5, r
+
+
+@posix_only
+@pytest.mark.parametrize("command", [("arei.cli", "zones"), ("arei.memory", "projects")])
+def test_a_closed_pipe_is_not_an_error(ready, command):
+    """`arei ... | head`: Python used to add two lines about a broken pipe."""
+    p = subprocess.Popen([sys.executable, "-m", *command], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.close()
+    err = p.stderr.read().decode()
+    p.stderr.close()
+    assert p.wait() == 141 and err == ""
+
+
+def test_probes_run_side_by_side_and_keep_their_order(stdio_spec):
+    import time
+
+    slow = {**stdio_spec, "args": ["-c", "import time; time.sleep(1.5)\n" + FAKE_STDIO]}
+    servers = {"c": slow, "a": slow, "b": slow, "x": {**stdio_spec, "auth": "oauth"}}
+    started = time.monotonic()
+    results = probe_all(servers, {})
+    assert [r.server for r in results] == ["c", "a", "b", "x"]
+    assert [r.state for r in results] == ["healthy"] * 3 + ["oauth"]
+    assert time.monotonic() - started < 4.0  # 4.5 s one after another, before any start-up time
+
+
+def test_probe_measures_what_the_definitions_cost(stdio_spec):
+    size = probe("fake", stdio_spec, {}).size
+    assert size.tools == 5 and size.definitions == 5 * 13  # {"name": "t0", "inputSchema": {"type": "object"}}
+    assert 0 < size.names < size.definitions and size.instructions == 0
 
 
 def test_stdio_below_minimum_is_unhealthy(stdio_spec):

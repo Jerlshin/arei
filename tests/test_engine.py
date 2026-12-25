@@ -9,7 +9,7 @@ import threading
 import pytest
 from conftest import IS_WINDOWS, digest_tree, git, posix_only, requires_git, write
 
-from arei.paths import runs_executable
+from arei.paths import canonical, runs_executable
 
 
 def test_dry_run_writes_nothing_and_creates_no_state(ready):  # T01
@@ -736,9 +736,8 @@ def test_apply_links_the_shared_rules(ready):
     assert "No changes" in ready.cli("apply").out
 
 
+@requires_git
 def test_a_plan_reads_each_repository_index_once(ready, monkeypatch):
-    if not shutil_which_git():
-        pytest.skip("git not installed")
     from arei import gitutil
 
     for n in range(3):
@@ -751,10 +750,21 @@ def test_a_plan_reads_each_repository_index_once(ready, monkeypatch):
     assert len(listed) == len(set(listed)) == 3
 
 
-def shutil_which_git():
-    from conftest import has_git
+@requires_git
+def test_a_submodule_is_its_own_project(ready):
+    """Git lists .git/modules/sub as its main checkout, where no session ever runs."""
+    from arei.gitutil import repo_info
 
-    return has_git()
+    lib, app = ready.repo("lib"), ready.repo("app")
+    git(app, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), "sub")
+    git(app / "sub", "worktree", "add", "-q", "--detach", str(ready.home / "sub-wt"))
+    info = repo_info(app / "sub")
+    assert info.main_root == info.toplevel == canonical(app / "sub")
+    assert info.worktrees == (canonical(app / "sub"), canonical(ready.home / "sub-wt"))
+    ready.add_project(app / "sub", "web-qa")
+    assert ready.cli("apply").code == 0
+    projects = json.loads((ready.home / ".claude.json").read_text(encoding="utf-8"))["projects"]
+    assert "playwright" in projects[canonical(app / "sub").as_posix()]["mcpServers"]
 
 
 @requires_git

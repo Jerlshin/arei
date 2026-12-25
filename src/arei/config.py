@@ -19,6 +19,7 @@ import yaml
 
 from . import CONFIG_SCHEMA_VERSION
 from .errors import ValidationError
+from .gitutil import repo_info
 from .paths import IS_WINDOWS, canonical, config_dir, expand_path, expand_str, is_within, real_home
 
 VAR_RE = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}")
@@ -28,7 +29,7 @@ UNCLASSIFIED = "unclassified"
 # --------------------------------------------------------------------------- YAML
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
+class _UniqueKeyLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):  # type: ignore[misc]
     """SafeLoader that rejects duplicate mapping keys (silently last-wins otherwise)."""
 
 
@@ -63,6 +64,22 @@ def load_yaml(path: Path, *, label: str | None = None) -> Any:
         where = f" line {mark.line + 1}" if mark else ""
         problem = getattr(exc, "problem", None) or "syntax error"
         raise ValidationError(f"{label}:{where}: {problem}") from None
+
+
+def front_matter(path: Path) -> dict:
+    """The YAML block a Markdown note or skill starts with; ``{}`` if there is none."""
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as fh:
+            block = re.match(r"---[ \t]*\n(.*?)^---[ \t]*$", fh.read(8192), re.DOTALL | re.MULTILINE)
+    except OSError:
+        return {}
+    if not block:
+        return {}
+    try:
+        meta = yaml.safe_load(block[1])
+    except yaml.YAMLError:  # agents write values such as `description: Fix: ...` without quotes
+        meta = dict(re.findall(r"^([A-Za-z_-]+):[ \t]*(\S.*)$", block[1], re.MULTILINE))
+    return meta if isinstance(meta, dict) else {}
 
 
 def dump_yaml(data: Any) -> str:
@@ -227,22 +244,26 @@ class Config:
         raise ValidationError(f"unknown profile '{name}'", hint="see `arei profile list`")
 
     def zone_for(self, path: Path) -> str:
-        """Longest-prefix zone for a canonical path; ``default_zone`` otherwise."""
-        target = canonical(path)
-        best, best_len = None, -1
-        for zone in self.zones.values():
-            for prefix in zone.paths:
-                if is_within(target, prefix) and len(str(prefix)) > best_len:
-                    best, best_len = zone.name, len(str(prefix))
-        return best or self.default_zone
+        """Longest-prefix zone for a path; ``default_zone`` otherwise."""
+        return _zone_for(canonical(path), self.zones, self.default_zone)
+
+    def session_zone(self, cwd: Path) -> str:
+        """Zone of a session in ``cwd``: that of the repository, if it is in one. A linked
+        worktree can be anywhere (Codex keeps them under ~/.codex) and is still its work."""
+        repo = repo_info(cwd)
+        return (_zone_for(repo.common_dir, self.zones, "") if repo else "") or self.zone_for(cwd)
+
+    def session_project(self, cwd: Path) -> ProjectIntent | None:
+        """Project of a session in ``cwd``, also in a linked worktree elsewhere."""
+        found, repo = self.project_for(cwd), repo_info(cwd)
+        return found or (self.project_for(repo.main_root) if repo and repo.main_root != repo.toplevel else None)
 
     def project_for(self, path: Path) -> ProjectIntent | None:
-        target = canonical(path)
-        best: ProjectIntent | None = None
-        for p in self.projects:
-            if is_within(target, p.path) and (best is None or len(str(p.path)) > len(str(best.path))):
-                best = p
-        return best
+        """The innermost registered project containing ``path``. One registered at the
+        home directory is about sessions in that directory, not about every folder below."""
+        target, home = canonical(path), canonical(real_home())
+        containing = [p for p in self.projects if target == p.path or (p.path != home and is_within(target, p.path))]
+        return max(containing, key=lambda p: len(str(p.path)), default=None)
 
 
 # --------------------------------------------------------------------------- loading

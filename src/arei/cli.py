@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import CONFIG_SCHEMA_VERSION, __version__
 from .config import Config, dump_yaml, load_config, load_yaml, portable
-from .errors import AreiError, ConflictError, DriftDetected, UnsupportedError, ValidationError
+from .errors import AreiError, ConflictError, DriftDetected, UnsupportedError, ValidationError, run_command
 from .fsutil import FileLock, atomic_write, secure_mkdir
 from .paths import canonical, config_dir, configure_stdio, contract_str, expand_path, real_home
 
@@ -320,8 +320,7 @@ def cmd_zones(args) -> int:
     cfg = _cfg(args)
     if args.path:
         p = canonical(expand_path(args.path))
-        z = cfg.zone_for(p)
-        proj = cfg.project_for(p)
+        z, proj = cfg.session_zone(p), cfg.session_project(p)
         _out(f"{contract_str(str(p))}: zone '{z}' ({cfg.zones[z].classification if z in cfg.zones else '?'})"
              + (f", project '{proj.id}'" if proj else ""))
         return 0
@@ -443,8 +442,11 @@ def cmd_doctor(args) -> int:
 
 def cmd_probe(args) -> int:
     """Speak MCP to each server directly: initialize, tools/list (paginated), optional tools/call."""
+    from dataclasses import asdict
+
+    from .context import save_sizes
     from .engine import load_secrets
-    from .probe import probe
+    from .probe import probe_all
 
     cfg = _cfg(args)
     secrets: dict[str, str] = {}
@@ -464,12 +466,13 @@ def cmd_probe(args) -> int:
             call = (args.call, json.loads(args.arguments or "{}"))
         except ValueError as exc:
             raise ValidationError("--arguments must be a JSON object") from exc
-    results = [probe(n, cfg.servers[n], secrets, timeout=args.timeout, call=call) for n in names]
+    results = probe_all({n: cfg.servers[n] for n in names}, secrets, timeout=args.timeout, call=call)
+    save_sizes(cfg, {r.server: r.size for r in results if r.size})
     if args.json:
-        _out(json.dumps([r.__dict__ for r in results], indent=2))
+        _out(json.dumps([asdict(r) for r in results], indent=2))
     else:
         for r in results:
-            extra = f"  {r.tools} tools" if r.tools else ""
+            extra = f"  {r.tools} tools, ~{r.size.definitions:,} tokens" if r.tools and r.size else ""
             extra += f"  [{r.call}]" if r.call else ""
             extra += f"  ({r.detail})" if r.detail else ""
             extra += f"  missing: {', '.join(r.missing_tools)}" if r.missing_tools else ""
@@ -478,6 +481,20 @@ def cmd_probe(args) -> int:
     if args.call and results[0].call and not results[0].call.endswith(": ok"):
         return 1
     return 1 if bad else 0
+
+
+def cmd_context(args) -> int:
+    """Estimated tokens a session in a folder starts with, per client."""
+    from dataclasses import asdict
+
+    from .context import CLIENTS, render, report
+
+    path = expand_path(args.path) if args.path else Path.cwd()
+    if not path.is_dir():
+        raise ValidationError(f"{contract_str(str(path))} is not a directory")
+    r = report(_cfg(args), path)
+    _out(json.dumps({**asdict(r), "total": {c: r.total(c) for c in CLIENTS}}, indent=2) if args.json else render(r))
+    return 0
 
 
 def cmd_run(args) -> int:
@@ -654,6 +671,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--arguments", help="JSON object of tool arguments for --call")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_probe)
+    s = sub.add_parser("context", help="Estimate the tokens every session in a folder starts with, per client")
+    s.add_argument("path", nargs="?", help="folder (default: the current one)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_context)
     s = sub.add_parser("run", help="Launch a command under the zone policy (restricted work fails closed)")
     s.add_argument("argv", nargs=argparse.REMAINDER)
     s.set_defaults(fn=cmd_run)
@@ -670,16 +691,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     configure_stdio()
     args = build_parser().parse_args(argv)
-    try:
-        return int(args.fn(args) or 0)
-    except AreiError as exc:
-        print(f"arei: {exc}", file=sys.stderr)
-        if exc.hint:
-            print(f"hint: {exc.hint}", file=sys.stderr)
-        return exc.exit_code
-    except KeyboardInterrupt:
-        print("arei: interrupted", file=sys.stderr)
-        return 130
+    return run_command("arei", lambda: int(args.fn(args) or 0))
 
 
 def legacy_sync_main() -> int:

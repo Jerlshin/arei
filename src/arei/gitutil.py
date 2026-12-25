@@ -17,7 +17,7 @@ from .paths import canonical, find_executable
 class RepoInfo:
     toplevel: Path  # root of the work tree containing the query path
     common_dir: Path  # shared .git directory (same for all linked worktrees)
-    main_root: Path  # root of the main work tree
+    main_root: Path  # root of the main work tree; the same as toplevel outside linked worktrees
     worktrees: tuple[Path, ...]  # all non-bare work tree roots, main first
 
 
@@ -39,15 +39,10 @@ def repo_info(path: Path) -> RepoInfo | None:
     path = canonical(path)
     if not path.is_dir():
         return None
-    out = _git(["rev-parse", "--show-toplevel", "--git-common-dir"], path)
-    if not out:
+    lines = (_git(["rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir"], path) or "").splitlines()
+    if len(lines) < 3:
         return None
-    lines = out.splitlines()
-    if len(lines) < 2:
-        return None
-    top = canonical(lines[0])
-    common = Path(lines[1])
-    common = canonical(common if common.is_absolute() else path / common)
+    top, common, own = canonical(lines[0]), canonical(path / lines[1]), canonical(path / lines[2])
     roots: list[Path] = []
     wt = _git(["worktree", "list", "--porcelain"], path) or ""
     cur: dict[str, str] = {}
@@ -59,11 +54,10 @@ def repo_info(path: Path) -> RepoInfo | None:
             continue
         key, _, val = line.partition(" ")
         cur[key] = val or "1"
-    main = roots[0] if roots else (common.parent if common.name == ".git" else top)
-    if top not in roots:
-        roots.append(top)
-    existing = tuple(r for r in dict.fromkeys(roots) if r.is_dir())
-    return RepoInfo(top, common, main, existing)
+    # In a submodule, or with a separate git directory, Git lists that directory as the main checkout.
+    roots = [r for r in roots if (r / ".git").exists()]
+    main = top if own == common or not roots else roots[0]
+    return RepoInfo(top, common, main, tuple(dict.fromkeys([main, *roots, top])))
 
 
 _CLIENT_FOLDERS = (".agents", ".claude", ".codex")

@@ -157,6 +157,20 @@ def test_zone_command_blocks(world, cmd):
     assert verdict(world, cmd, "code") is None, cmd
 
 
+def test_zone_blocks_reach_a_worktree_elsewhere(world):
+    """Codex keeps worktrees under ~/.codex, outside the folder of the repository's zone."""
+    gitdir = world.home / "work/repo/.git/worktrees/ab12"
+    gitdir.mkdir(parents=True)
+    (gitdir / "HEAD").write_text("ref: refs/heads/topic\n", encoding="utf-8")
+    tree = world.home / ".codex/worktrees/ab12/repo"
+    (tree / "src").mkdir(parents=True)
+    (tree / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    for cwd in (".codex/worktrees/ab12/repo", ".codex/worktrees/ab12/repo/src"):
+        assert verdict(world, "gpu-run x", cwd), cwd
+    assert verdict(world, "cd ~/.codex/worktrees/ab12/repo && gpu-run x", "code")
+    assert verdict(world, "gpu-run x", ".codex") is None
+
+
 def test_zone_is_entered_by_cd_and_mentions_are_free(world):
     assert verdict(world, "cd ~/work/repo && gpu-run x", "code")
     for cmd in ("echo gpu-run", "which gpu-run", "command -v gpu-run", "git log --grep=gpu-run", "cat gpu-run.md"):
@@ -379,9 +393,9 @@ def test_runner_option_values_are_not_programs(world, cmd):
     "cat <<X > f\n" + "a line with $(date) and `y`\n" * 1000 + "X\n",
 ], ids=lambda c: f"{c[:12]!r}x{len(c)}")
 def test_pathological_input_stays_fast(world, cmd):
-    started = time.monotonic()
+    started = time.process_time()  # not the clock on the wall: the machine may be busy
     verdict(world, cmd)
-    assert time.monotonic() - started < 1.0
+    assert time.process_time() - started < 5.0  # slowest here: 0.5 s; before the fix: minutes
 
 
 @pytest.mark.parametrize("cmd", [

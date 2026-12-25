@@ -5,6 +5,10 @@ Messages must never include credential values or raw configuration content.
 
 from __future__ import annotations
 
+import os
+import sys
+from collections.abc import Callable
+
 
 class AreiError(Exception):
     """Base class. ``exit_code`` is part of the public CLI contract."""
@@ -67,6 +71,28 @@ class DriftDetected(AreiError):
 
     exit_code = 8
     category = "drift"
+
+
+def run_command(prog: str, command: Callable[[], int]) -> int:
+    """Run a command for the shell: a failure is one line on stderr and an exit code."""
+    try:
+        code = command()
+        sys.stdout.flush()
+        return code
+    except AreiError as exc:
+        print(f"{prog}: {exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"hint: {exc.hint}", file=sys.stderr)
+        return exc.exit_code
+    except BrokenPipeError:  # `arei ... | head`: the reader has seen enough
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 141  # what a shell reports for SIGPIPE
+    except OSError as exc:
+        print(f"{prog}: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(f"{prog}: interrupted", file=sys.stderr)
+        return 130
 
 
 EXIT_CODES = {

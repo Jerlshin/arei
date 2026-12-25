@@ -43,8 +43,8 @@ class Verdict:
 
 
 def classify(cfg: Config, cwd: Path) -> Verdict:
-    zone = cfg.zone_for(cwd)
-    proj = cfg.project_for(cwd)
+    zone = cfg.session_zone(cwd)
+    proj = cfg.session_project(cwd)
     reasons = []
     z = cfg.zones.get(zone)
     if z and z.restricted:

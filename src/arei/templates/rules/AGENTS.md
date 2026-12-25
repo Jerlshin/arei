@@ -14,5 +14,5 @@ Edit this file in the AREI config directory (`rules/AGENTS.md`).
 - Restricted work is never launched through AREI unless an enforced isolation backend is available.
 
 ## Continuity
-- Check `arei-memory list` and `.arei/HANDOFF.md` before substantive work; record
-  `arei-memory handoff` before pausing.
+- In an existing project, start with `arei-memory brief`: the last handoff, the resume note and
+  the list of notes. Record `arei-memory handoff` before pausing.
