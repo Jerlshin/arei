@@ -150,8 +150,30 @@ def test_rules_link_adds_links_and_never_overwrites_files(ready):
     r = ready.cli("rules", "link")
     assert r.code == 0
     assert (ready.home / ".claude/CLAUDE.md").is_symlink()
+    assert (ready.home / ".gemini/GEMINI.md").is_symlink()
     assert (ready.home / ".codex/AGENTS.md").read_text() == "my own rules\n"
-    assert "conflict" in ready.cli("rules", "status").out
+    st = ready.cli("rules", "status").out
+    assert "conflict" in st
+    assert st.count(" ok ") == 2
+
+
+@posix_only
+def test_rules_targets_do_not_collapse_linked_symlinks(ready):
+    assert ready.cli("rules", "link").code == 0
+    targets = [
+        ready.home / ".claude/CLAUDE.md",
+        ready.home / ".codex/AGENTS.md",
+        ready.home / ".gemini/GEMINI.md",
+    ]
+    assert all(p.is_symlink() for p in targets)
+    st = ready.cli("rules", "status")
+    assert st.code == 0
+    assert st.out.count(" ok ") == 3
+    doc = json.loads(ready.cli("doctor", "--json").out)
+    rules_checks = [c for c in doc["checks"] if c["id"] == "rules"]
+    assert len(rules_checks) == 3
+    assert ready.cli("uninstall").code == 0
+    assert all(not p.exists() and not p.is_symlink() for p in targets)
 
 
 @posix_only

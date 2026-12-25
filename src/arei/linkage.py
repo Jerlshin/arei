@@ -34,9 +34,12 @@ def rules_targets(cfg: Config) -> list[Path]:
     seen: set[Path] = set()
     uniq: list[Path] = []
     for p in out:
-        cp = canonical(p)
-        if cp not in seen:
-            seen.add(cp)
+        # Resolve parent symlinks / Windows drive casing without dereferencing
+        # the leaf symlink itself (all linked rules point to the same AGENTS.md).
+        ep = expand_path(p)
+        key = canonical(ep.parent) / ep.name
+        if key not in seen:
+            seen.add(key)
             uniq.append(p)
     return uniq
 
