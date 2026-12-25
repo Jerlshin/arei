@@ -177,7 +177,7 @@ custom_skills: []                      # mirrored everywhere
 
 A skill named in a non-global profile's `skills:` list, and not in `custom_skills`, is installed only in projects that use that profile: `arei apply` links it from `library_dir` into `<project>/.claude/skills/` and `<project>/.agents/skills/`, and excludes those links from Git locally. Removing the profile or project removes the links. AREI changes only links it created; `arei skills status` and `arei doctor` report a missing source, a conflicting file, or a skill that is still installed globally (which scoping cannot hide).
 
-`arei rollback` restores native files, not skill links: links always follow the configuration, so revert the profile and run `arei apply`.
+`arei rollback` restores native files, not links to skills or to the shared rules file: links always follow the configuration, so revert the profile and run `arei apply`. `arei uninstall` removes them.
 
 ## Environment variables
 

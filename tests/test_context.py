@@ -28,7 +28,7 @@ def context(sb, *args):
     r = sb.cli("context", *args, "--json")
     assert r.code == 0, r.err
     doc = json.loads(r.out)
-    return {what: tokens for what, tokens in doc["rows"]}, doc
+    return {what.replace("\\", "/"): tokens for what, tokens in doc["rows"]}, doc
 
 
 def test_report_adds_up_what_each_client_loads(world):

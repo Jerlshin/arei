@@ -159,7 +159,10 @@ def test_snapshot_verify_and_exact_restore(ready):  # T04, T05
     assert r.code == 0 and "verified" in r.out
     r = ready.cli("rollback", "--exact")
     assert r.code == 0, r.err
-    assert digest_tree(ready.home, skip=(".arei",)) == before
+    # Links to the shared rules (copies on Windows) follow the configuration, not snapshots, as skill links do.
+    rules = (".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md")
+    assert all((ready.home / f).is_file() for f in rules)
+    assert digest_tree(ready.home, skip=(".arei", *rules)) == before
 
 
 @posix_only

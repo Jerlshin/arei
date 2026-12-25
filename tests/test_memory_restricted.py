@@ -290,7 +290,7 @@ def test_a_worktree_shares_notes_and_log_with_its_repository(notes):
     assert "zone 'research'" in notes.cli("zones", str(tree)).out
     assert "leakage.md" in notes.memory("list", cwd=tree).out
     assert notes.memory("handoff", "from the tree", cwd=tree).code == 0
-    entry = _log(notes)
+    entry = _log(notes).replace("\\", "/")
     assert not (tree / ".arei").exists() and "**Trust zone:** research" in entry
     assert f"`feature` / `{git(tree, 'rev-parse', 'HEAD').strip()}`" in entry and "worktrees/ab12/Demo" in entry
     assert "from the tree" in notes.memory("brief", cwd=tree).out

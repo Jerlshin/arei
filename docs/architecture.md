@@ -88,7 +88,7 @@ AREI provides a **recoverable multi-file transaction**, not a multi-file atomic 
 | One writer | Two AREI processes never apply concurrently. | `fcntl.flock` (POSIX) or `msvcrt.locking` (Windows); the OS releases it if the holder dies. |
 | Concurrent native edits | A client writing a file between planning and writing is detected; that file is re-planned against the new content. | SHA-256 check immediately before each replace. |
 | Crash recovery | After an interruption, `arei status` exits 7 and `arei recover` restores every pre-image (or `--forward` completes the apply). | `state/journal.json` lists every planned write with before/after hashes. |
-| Reversibility | Every apply, rollback and migration can be undone. | Encrypted snapshot of every file before change. |
+| Reversibility | Every apply, rollback and migration can be undone. Links to skills and the shared rules file are not part of a transaction; they follow the configuration. | Encrypted snapshot of every file before change. |
 
 Not guaranteed: that all files change at the same instant (a reader can observe some files already updated during an apply), and protection against processes that ignore the lock (native clients do not take it; the hash check narrows but cannot close that window).
 

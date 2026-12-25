@@ -157,6 +157,14 @@ def test_zone_command_blocks(world, cmd):
     assert verdict(world, cmd, "code") is None, cmd
 
 
+@pytest.mark.skipif(not IS_WINDOWS, reason="drive letters")
+def test_a_drive_is_neither_a_host_nor_its_current_folder(world):
+    from arei.guards import _followed, _is_remote
+
+    assert _followed("C:/nope", last=False).lower() == "c:/nope"
+    assert not _is_remote("C:/data") and not _is_remote("C:\\data") and _is_remote("host:dir")
+
+
 def test_zone_blocks_reach_a_worktree_elsewhere(world):
     """Codex keeps worktrees under ~/.codex, outside the folder of the repository's zone."""
     gitdir = world.home / "work/repo/.git/worktrees/ab12"
@@ -432,6 +440,8 @@ def test_here_string_data_is_not_overread(world, cmd):
     ("ls -1t | tail -n +6 | xargs rm -rf", "."),
     ("ls *.log | xargs rm -rf", "."),
     ("rsync -a --delete ~/code/on-topic/ /tmp/mirror/", "code"),
+    ("rsync -a --delete ~/code/ backup-host:", "code"),
+    ("rsync -a --delete ~/code/ rsync://backup-host/home/", "code"),
     ("rsync -an --delete /tmp/empty/ ~/", "code"),
     ("git clean -fdx", "code/on-topic"),
     ("git -C ~ clean -ndx", "code"),

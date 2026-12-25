@@ -562,7 +562,7 @@ def _sync_or_clean_targets(inv: Invocation) -> list[Value]:
                 not o.startswith("--") and "n" in o for o in options):
             return []
         operands = [a for a in _strip_values(inv.args, {"-e", "--rsh", "--exclude", "--include"}) if not a.text.startswith("-")]
-        return [operands[-1]] if len(operands) > 1 and ":" not in operands[-1].text else []
+        return [operands[-1]] if len(operands) > 1 and not _is_remote(operands[-1].text) else []
     if inv.name != "git":
         return []
     i, cwd = _git_command(inv.args, inv.cwd)
@@ -575,6 +575,12 @@ def _sync_or_clean_targets(inv: Invocation) -> list[Value]:
         return []
     specs = [a for a in _strip_values(rest, {"-e", "--exclude"}) if not a.text.startswith("-")] or [Value(".", True)]
     return [Value(path, True) for a in specs if a.resolved and (path := absolute(a.text, cwd))]
+
+
+def _is_remote(path: str) -> bool:
+    """``host:path``, as rsync reads it: a colon before the first slash. A drive letter is no host."""
+    host, colon, _ = path.replace("\\", "/").partition("/")[0].partition(":")
+    return bool(colon) and not (paths.IS_WINDOWS and len(host) == 1)
 
 
 def _strip_values(args: list[Value], with_value: set[str]) -> list[Value]:
